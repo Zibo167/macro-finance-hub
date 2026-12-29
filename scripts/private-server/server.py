@@ -1,6 +1,7 @@
 """Single-process loopback gateway for the exported site and owner-only JSON/CSV."""
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 from pathlib import Path
 import re
@@ -93,17 +94,30 @@ def _valid_credential_fields(params: dict, required: set[str]) -> bool:
     return True
 
 
+def _load_proxy_secret(path: Path | None) -> str:
+    if path is None:
+        return ""
+    file = Path(path)
+    if not file.is_absolute() or not paths.standalone(file) or file.stat().st_size > 1024:
+        raise ValueError("代理校验密钥文件须为独立绝对路径且大小合规")
+    secret = file.read_text(encoding="utf-8").strip()
+    if len(secret) < 32 or not secret.isascii():
+        raise ValueError("代理校验密钥须为至少 32 位 ASCII 字符串")
+    return secret
+
+
 class PrivateServer(ThreadingHTTPServer):
     """Bind only IPv4 loopback, including when a fixed HTTPS origin is configured."""
     allow_reuse_address = False
 
     def __init__(self, config_dir: Path | None, port: int = 0, *, static_dir: Path | None = None,
                  origin: str | None = None, secure_cookie: bool = False, strict: bool = True,
-                 trust_proxy: bool = False):
+                 trust_proxy: bool = False, proxy_secret_file: Path | None = None):
         self.static_dir = _export_root(Path(static_dir)) if static_dir else None
         self.snapshots = SnapshotManager(config_dir, strict=strict) if config_dir else None
         self.secure_cookie = secure_cookie or bool(origin)
         self.trust_proxy = bool(trust_proxy and origin)
+        self.proxy_secret = _load_proxy_secret(proxy_secret_file)
         self._slots = BoundedSemaphore(24)
         host = _origin(origin) if origin else None
         super().__init__(("127.0.0.1", port), Handler)
@@ -292,6 +306,10 @@ class Handler(BaseHTTPRequestHandler):
         post = self.command == "POST"
         if self.headers.get_all("Host") != [server.host]:
             raise AuthError(403)
+        if server.proxy_secret:
+            supplied = self.headers.get_all("X-Macro-Tunnel-Secret", [])
+            if len(supplied) != 1 or not supplied[0].isascii() or not hmac.compare_digest(server.proxy_secret, supplied[0]):
+                raise AuthError(403)
         if server.trust_proxy and self.headers.get_all("X-Forwarded-Proto", []) != ["https"]:
             raise AuthError(400)
         origins = self.headers.get_all("Origin", [])

@@ -56,6 +56,9 @@ def _arguments(argv):
             sub.add_argument("--secure-cookie", action="store_true", help="强制标记 Secure")
             sub.add_argument("--trust-proxy", action="store_true",
                              help="仅当所有入站经受信 HTTPS 代理且覆盖 X-Forwarded-Proto 时启用")
+            sub.add_argument("--proxy-secret-file", type=Path,
+                             default=Path(os.environ["MACRO_PRIVATE_PROXY_SECRET_FILE"]) if os.environ.get("MACRO_PRIVATE_PROXY_SECRET_FILE") else None,
+                             help="隧道共享校验密钥文件绝对路径（防绕过同源网关直连）")
     return parser.parse_args(argv)
 
 
@@ -84,7 +87,8 @@ def main(argv=None):
         if args.command == "serve":
             with PrivateServer(directory, args.port, static_dir=args.static_dir,
                                origin=args.origin, secure_cookie=args.secure_cookie,
-                               trust_proxy=args.trust_proxy) as server:
+                               trust_proxy=args.trust_proxy,
+                               proxy_secret_file=args.proxy_secret_file) as server:
                 print("私人服务仅监听 127.0.0.1，端口", server.server_port, "。按 Ctrl+C 停止。", flush=True)
                 server.serve_forever()
             return 0

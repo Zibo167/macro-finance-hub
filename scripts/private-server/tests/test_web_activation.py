@@ -396,10 +396,24 @@ class WebActivationAndPasswordTests(unittest.TestCase):
             self.assertNotIn("verifier", info)
 
     def test_trust_proxy_requires_https_forwarded_proto(self):
-        srv = self._start_server(origin="https://macro.zibo-zhou.top", trust_proxy=True)
+        secret_file = self.root / "proxy.secret"
+        secret_val = secrets.token_urlsafe(48)
+        secret_file.write_text(secret_val, encoding="utf-8")
+        srv = self.enterContext(PrivateServer(
+            self.config, strict=False, origin="https://macro.zibo-zhou.top",
+            trust_proxy=True, proxy_secret_file=secret_file,
+        ))
+        thread = threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(srv.shutdown)
         agent = SessionAgent(srv)
-        res, _ = agent.call("/health")
-        self.assertEqual(res.status, 400)
-        res, data = agent.call("/health", headers={"X-Forwarded-Proto": "https"})
+        # Missing or wrong proxy secret rejected with 403 (prevents bypassing Worker gateway).
+        self.assertEqual(agent.call("/health", headers={"X-Forwarded-Proto": "https"})[0].status, 403)
+        self.assertEqual(agent.call("/health", headers={"X-Forwarded-Proto": "https", "X-Macro-Tunnel-Secret": "wrong"})[0].status, 403)
+        # Missing HTTPS forwarded proto rejected with 400.
+        self.assertEqual(agent.call("/health", headers={"X-Macro-Tunnel-Secret": secret_val})[0].status, 400)
+        # Valid proxy secret + HTTPS proto succeeds.
+        res, data = agent.call("/health", headers={"X-Forwarded-Proto": "https", "X-Macro-Tunnel-Secret": secret_val})
         self.assertEqual(res.status, 200)
         self.assertEqual(data["service"], "macro-private-v3")
