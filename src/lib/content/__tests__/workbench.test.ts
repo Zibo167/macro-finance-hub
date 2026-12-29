@@ -1,11 +1,17 @@
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { Script } from "node:vm";
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { init, use } from "echarts/core";
 import type { EChartsOption } from "echarts";
 import { SVGRenderer } from "echarts/renderers";
 import { describe, expect, it, vi } from "vitest";
 import WorkbenchPage from "@/app/workbench/page";
+import { seriesOptions } from "@/components/charts/macroOptions";
+import { ModelPanel } from "@/components/workbench/ModelPanel";
+import { loadMacroDataset, macroDatasets } from "@/lib/quant/datasets";
 import { PyodideClient } from "@/lib/pyodide/client";
 import { pythonScripts, reproductionCode } from "@/lib/pyodide/scripts";
 import type { ModelRequest, WorkerRequest, WorkerResponse } from "@/lib/pyodide/types";
@@ -20,12 +26,33 @@ use(SVGRenderer);
 describe("工作台静态导出与 Python 接口", () => {
   it("初始页面直接显示内置样本、四个模型和待机引擎", async () => {
     const html = renderToStaticMarkup(await WorkbenchPage());
-    for (const label of ["中美利率与汇率", "美欧日政策与通胀", "全球流动性与新兴市场",
+    for (const label of [...macroDatasets.map(meta => meta.name),
       "2015-01", "2025-12", "132", "运行模型", "预热引擎", "待机", "tabular-nums", "样本概览"]) {
       expect(html).toContain(label);
     }
     expect(html.match(/role="tab"/g)).toHaveLength(4);
     expect(html).not.toContain("cdn.jsdelivr.net");
+  });
+
+  it.each(macroDatasets)("$name 的工作台预览与多变量图使用实际样本", async meta => {
+    const data = await loadMacroDataset(meta, path => readFile(join("public", path), "utf8"));
+    const source = { data, meta, key: meta.id };
+    const html = renderToStaticMarkup(createElement(ModelPanel, {
+      source, busy: false, loading: false, run: vi.fn(),
+    }));
+    expect(html).toContain("建模前的样本时序图");
+    expect(html).toContain(`${data.rows.length} 期`);
+    expect(html).not.toMatch(/NaN|Infinity|undefined/);
+    const columns = meta.defaultSeries.map(key => meta.columns.find(c => c.key === key)!);
+    const primary = columns[0];
+    expect(html).toContain(data.rows.at(-1)!.values[primary.key]!.toFixed(primary.digits) + primary.unit);
+    for (const group of [[primary], columns]) {
+      const option = seriesOptions(group, data.rows, false);
+      expect(option.series).toMatchObject(group.map(c => ({
+        name: c.label, data: data.rows.map(row => row.values[c.key]),
+      })));
+      for (const width of [260, 960]) draw(option, width);
+    }
   });
 
   it.each([

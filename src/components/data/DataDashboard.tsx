@@ -113,7 +113,7 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
           {macroDatasets.map((item, index) => (
             <button type="button" key={item.id} title={item.description}
               aria-pressed={meta.id === item.id} onClick={() => choose(index)}>
-              {item.name}<small>{item.frequency === "monthly" ? "月度" : "季度"}</small>
+              <span>{item.name}</span><small>{item.frequency === "monthly" ? "月度" : "季度"}</small>
             </button>
           ))}
         </div>
@@ -122,7 +122,10 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
             <RotateCcw size={15} strokeWidth={1.65} />恢复内置数据
           </button>
         ) : (
-          <p className="meta"><span>教学模拟</span>{data.rows.length} 期 · {data.columns.length} 项指标</p>
+          <p className="meta" role="status">
+            <span>教学模拟</span>{data.rows.length} 期 · {data.columns.length} 项指标
+            <span className="source-description">{meta.description}</span>
+          </p>
         )}
       </div>
       {upload && <div className="data-feedback" role="status">

@@ -1,0 +1,6 @@
+/*.html
+  Content-Type: text/html; charset=utf-8
+/datasets/*.csv
+  Content-Type: text/csv; charset=utf-8
+/workers/*.js
+  Content-Type: application/javascript; charset=utf-8

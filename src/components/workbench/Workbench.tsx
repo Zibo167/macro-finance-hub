@@ -136,9 +136,11 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
       <div className="wb-source">
         <label><Database size={16} strokeWidth={1.65} />数据源
           <select value={sourceKey} disabled={busy} onChange={e => choose(e.target.value)}>
-            {sources.map(({ key, meta }) => (
-              <option value={key} key={key}>{key === "dashboard" ? "看板 · " : ""}{meta.name}</option>
-            ))}
+            <optgroup label={`内置数据集 · ${macroDatasets.length} 套`}>
+              {macroDatasets.map(meta => <option value={meta.id} key={meta.id}>{meta.name}</option>)}
+            </optgroup>
+            {dashboard && <option value={dashboard.key}>看板 · {dashboard.meta.name}</option>}
+            {upload && <option value={upload.key}>本地 · {upload.meta.name}</option>}
           </select>
         </label>
         <input ref={fileInput} hidden type="file" accept=".csv,text/csv" aria-label="选择 CSV 文件"
@@ -150,11 +152,12 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
           title="UTF-8 CSV，含 date 日期列与数值列。数据只在本地处理。">
           <FileUp size={16} strokeWidth={1.65} />导入 CSV <span>或拖放至此</span>
         </button>
-        <p>
+        <p role="status">
           <span>{source.meta.frequency === "custom" ? "本地 CSV" :
             source.meta.frequency === "monthly" ? "教学模拟 · 月度" : "教学模拟 · 季度"}</span>
           {rows[0].date} 至 {rows.at(-1)!.date}　{rows.length} 期 × {columns.length} 项
         </p>
+        <div className="source-description meta">{source.meta.description}</div>
       </div>
       {error && <p className="data-error" role="alert">{error}</p>}
       <ModelPanel key={sourceKey} source={source} run={run} busy={busy} loading={loading} />

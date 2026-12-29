@@ -1,13 +1,24 @@
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, Check, X } from "lucide-react";
 import {
   dimensions, options, scenarios, scoreScenarioAnswers,
   type Dimension, type ScenarioAnswers, type ScenarioId, type Submissions,
 } from "@/lib/quant/scenarios";
+import { disciplineIds, disciplines } from "@/types/content";
 import { ResetButton } from "./Controls";
 
 const labels = { bondYield: "国债收益率", fxDomestic: "本币汇率", liquidity: "广义流动性" };
+const filters = ["all", ...disciplineIds] as const;
+type Filter = (typeof filters)[number];
+const questions = scenarios.map((scenario, index) => ({
+  ...scenario, number: index + 1, label: String(index + 1).padStart(2, "0"),
+}));
+
+function questionsFor(filter: Filter) {
+  return filter === "all" ? questions : questions.filter(q => q.discipline === filter);
+}
+
 const advice = {
   bondYield: "分开判断政策预期与期限溢价，再比较短端和长端。",
   fxDomestic: "先确定本币和标价方向，再比较利差、避险与干预的影响。",
@@ -15,13 +26,16 @@ const advice = {
 };
 
 export function ScenarioQuiz() {
-  const [current, setCurrent] = useState(0);
+  const [filter, setFilter] = useState<Filter>("all");
+  const [question, setQuestion] = useState(questions[0]);
   const [drafts, setDrafts] = useState<Partial<Record<ScenarioId, Partial<ScenarioAnswers>>>>({});
   const [submitted, setSubmitted] = useState<Submissions>({});
   const paper = useRef<HTMLFormElement>(null);
   const report = useRef<HTMLElement>(null);
+  const active = useRef<HTMLButtonElement>(null);
   const { score, total, results, completed, byDimension } = scoreScenarioAnswers(submitted);
-  const question = scenarios[current];
+  const visible = questionsFor(filter);
+  const pending = visible.filter(q => !submitted[q.id]);
   const { id, answer } = question;
   const choices = submitted[id] ?? drafts[id] ?? {};
   const { bondYield, fxDomestic, liquidity } = choices;
@@ -29,22 +43,40 @@ export function ScenarioQuiz() {
   const finished = completed === scenarios.length;
   const remaining = dimensions.filter(d => !choices[d]).length;
 
+  // Keep the active row in view without shifting the page away from the answer form.
+  useEffect(() => {
+    const row = active.current;
+    const nav = row?.parentElement;
+    if (!row || !nav || nav.scrollHeight <= nav.clientHeight) return;
+    if (row.offsetTop < nav.scrollTop) nav.scrollTop = row.offsetTop;
+    const bottom = row.offsetTop + row.offsetHeight;
+    if (bottom > nav.scrollTop + nav.clientHeight) nav.scrollTop = bottom - nav.clientHeight;
+  }, [filter, question]);
+
+  function chooseFilter(value: Filter) {
+    const group = questionsFor(value);
+    setFilter(value);
+    if (!group.includes(question)) setQuestion(group.find(q => !submitted[q.id]) ?? group[0]);
+  }
+
   function select<D extends Dimension>(dimension: D, value: ScenarioAnswers[D]) {
     setDrafts({ ...drafts, [id]: { ...choices, [dimension]: value } });
   }
-  function showQuestion(index: number) {
-    setCurrent(index);
+  function showQuestion(item: (typeof questions)[number]) {
+    setQuestion(item);
     requestAnimationFrame(() => {
       const form = paper.current;
       if (form && form.getBoundingClientRect().top < 64) form.scrollIntoView();
     });
   }
   function next() {
-    for (let step = 1; step <= scenarios.length; step++) {
-      const index = (current + step) % scenarios.length;
-      if (!submitted[scenarios[index].id]) {
-        showQuestion(index);
-        break;
+    if (pending.length) {
+      showQuestion(pending.find(q => q.number > question.number) ?? pending[0]);
+    } else {
+      const other = questions.find(q => !submitted[q.id]);
+      if (other) {
+        setFilter(other.discipline);
+        showQuestion(other);
       }
     }
   }
@@ -53,22 +85,34 @@ export function ScenarioQuiz() {
     <section>
       <div className="section-heading lab-heading">
         <h2>宏观情景测验</h2>
-        <ResetButton label="重置测验" onClick={() => { setCurrent(0); setDrafts({}); setSubmitted({}); }} />
+        <ResetButton label="重置测验" onClick={() => {
+          setFilter("all"); setQuestion(questions[0]); setDrafts({}); setSubmitted({});
+        }} />
       </div>
       <div className="lab-grid quiz-grid">
         <div className="lab-controls">
+          <div className="quiz-filters" role="group" aria-label="按学科筛选情景题">
+            {filters.map(value => (
+              <button type="button" key={value} aria-pressed={filter === value} onClick={() => chooseFilter(value)}>
+                {value === "all" ? `全部 ${questions.length} 题` : disciplines[value].name}
+              </button>
+            ))}
+          </div>
           <div className="lab-row" aria-live="polite">
-            <h3>已完成 {completed} / {scenarios.length}</h3><strong>得分 {score} / {total}</strong>
+            <h3>全卷 {completed} / {scenarios.length}</h3><strong>得分 {score} / {total}</strong>
           </div>
           <progress max={scenarios.length} value={completed} aria-label="答题进度" />
+          {filter !== "all" && <p className="meta" role="status">
+            {disciplines[filter].name} · 已完成 {visible.length - pending.length} / {visible.length} 题
+          </p>}
           <nav aria-label="情景题目" className="quiz-nav">
-            {scenarios.map(({ title, id }, index) => {
-              const row = results.find(entry => entry.id === id);
+            {visible.map(item => {
+              const row = results.find(entry => entry.id === item.id);
               return (
-                <button type="button" key={id} onClick={() => showQuestion(index)}
-                  aria-current={current === index ? "step" : undefined}
-                  aria-label={`第 ${index + 1} 题 ${title}${row ? "，得分 " + row.score : ""}`}>
-                  <span>0{index + 1}</span><span>{title}</span>
+                <button type="button" key={item.id} onClick={() => showQuestion(item)}
+                  ref={question === item ? active : null} aria-current={question === item ? "step" : undefined}
+                  aria-label={`第 ${item.number} 题 ${item.title}${row ? "，得分 " + row.score : ""}`}>
+                  <span>{item.label}</span><span>{item.title}</span>
                   {row && <small data-tone={row.score === 3 ? "positive" : "negative"}>{row.score}/3</small>}
                 </button>
               );
@@ -94,9 +138,9 @@ export function ScenarioQuiz() {
               if (completed + 1 === scenarios.length) requestAnimationFrame(() => report.current?.scrollIntoView());
             }
           }}>
-            <p className="eyebrow">情景 0{current + 1} / 0{scenarios.length}　{question.market}</p>
-            <h3 className="editorial">{question.title}</h3>
-            <p className="quiz-prompt">{question.prompt}</p>
+            <p className="eyebrow">情景 {question.label} / {questions.length}　{question.market}</p>
+            <h3 className="editorial" aria-live="polite">{question.title}</h3>
+            <p className="quiz-prompt">{question.background}{question.event}</p>
             {dimensions.map(d => (
               <fieldset key={d} disabled={!!result}>
                 <legend>
@@ -124,7 +168,9 @@ export function ScenarioQuiz() {
               ) : (
                 <>
                   <strong role="status">本题得分 {result.score} / 3</strong>
-                  {!finished && <button type="button" className="button-primary" onClick={next}>下一题 <ArrowRight size={16} strokeWidth={1.65} /></button>}
+                  {!finished && <button type="button" className="button-primary" onClick={next}>
+                    {pending.length ? "下一题" : "继续另一学科"} <ArrowRight size={16} strokeWidth={1.65} />
+                  </button>}
                 </>
               )}
             </div>

@@ -45,8 +45,17 @@ describe("操演面板与图表", () => {
     }
   });
 
-  it("八题可选，初始九个方向未选中，不能提前提交或显示答案", () => {
+  it("全卷和两学科均可筛选，十六题连续编号，初始不可提前提交或查看答案", () => {
     const html = renderToStaticMarkup(createElement(ScenarioQuiz));
+    expect(html).toContain('aria-pressed="true">全部 16 题');
+    for (const subject of ["货币银行学", "国际金融学"]) {
+      expect(html).toContain(`aria-pressed="false">${subject}`);
+    }
+    expect(html).toContain("全卷 0 / 16");
+    expect(html).toContain("得分 0 / 48");
+    expect([...html.matchAll(/<span>(\d+)<\/span>/g)].map(match => match[1]))
+      .toEqual(Array.from({ length: 16 }, (_, i) => String(i + 1).padStart(2, "0")));
+    expect(html).toContain(scenarios[0].background + scenarios[0].event);
     for (const { title } of scenarios) expect(html).toContain(title);
     expect(html.match(/type="radio"/g)).toHaveLength(9);
     expect(html).not.toContain("checked");

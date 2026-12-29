@@ -19,9 +19,18 @@ import { describeUpload, loadMacroDataset, macroDatasets } from "@/lib/quant/dat
 use(SVGRenderer);
 
 const cases = [
-  ["us_cn_rates_fx_monthly", 2015, 132, "us_2y,us_10y,cn_10y,fed_funds,usdcny,us_cpi_yoy,cn_cpi_yoy,dxy"],
-  ["g3_policy_inflation_quarterly", 2010, 64, "fed_rate,ecb_rate,boj_rate,us_cpi,ez_cpi,jp_cpi,eurusd,usdjpy"],
-  ["global_liquidity_em_monthly", 2016, 120, "dxy,us_10y,vix,embi_spread_bps,brent_oil,gold_usd,m2_us_yoy"],
+  ["us_cn_rates_fx_monthly", 2015, 132,
+    "us_2y,us_10y,cn_10y,fed_funds,usdcny,us_cpi_yoy,cn_cpi_yoy,dxy", "+70.0", "bp"],
+  ["g3_policy_inflation_quarterly", 2010, 64,
+    "fed_rate,ecb_rate,boj_rate,us_cpi,ez_cpi,jp_cpi,eurusd,usdjpy", "+164.0", "bp"],
+  ["global_liquidity_em_monthly", 2016, 120,
+    "dxy,us_10y,vix,embi_spread_bps,brent_oil,gold_usd,m2_us_yoy", "+13.0", "bp"],
+  ["fed_balance_sheet_liquidity_monthly", 2015, 132,
+    "fed_assets_tn,reserves_tn,on_rrp_tn,tga_tn,net_liquidity_tn,sofr,hy_oas_bps,sp500", "+0.687", "万亿美元"],
+  ["china_credit_macro_monthly", 2016, 120,
+    "m1_yoy,m2_yoy,tsf_yoy,dr007,lpr_1y,cn_10y,pmi_mfg,ppi_yoy", "−355.0", "bp"],
+  ["fx_carry_volatility_monthly", 2015, 132,
+    "usdjpy,audusd,usdmxn,eurusd,us_jp_2y_spread,us_mx_2y_spread,fx_vol_index,carry_excess_ret", "+614.0", "bp"],
 ] as const;
 
 function readAsset(path: string) {
@@ -55,7 +64,7 @@ describe("宏观数据资产", () => {
     expect(renderToStaticMarkup(createElement(DataDashboard, { datasets }))).toEqual(html);
   });
 
-  it.each(cases)("%s 的字段、连续性、缺失值和预设均符合清单", async (id, year, count, header) => {
+  it.each(cases)("%s 的字段、连续性、缺失值和预设均符合清单", async (id, year, count, header, value, unit) => {
     const meta = macroDatasets.find(item => item.id === id)!;
     expect(meta.path).toBe(`/datasets/${id}.csv`);
     const data = await loadMacroDataset(meta, readAsset);
@@ -75,6 +84,12 @@ describe("宏观数据资产", () => {
     for (const key of [...meta.defaultSpread, ...meta.defaultSeries, ...meta.alternativeSpread ?? []]) {
       expect(data.columns).toContain(key);
     }
+    const html = renderToStaticMarkup(createElement(Analysis, { meta, rows: data.rows }));
+    expect(html).toContain(`<strong>${value}</strong> ${unit}`);
+    expect(html).not.toMatch(/NaN|Infinity|undefined/);
+    expect(describeUpload(id, data)).toMatchObject({
+      columns: meta.columns, defaultSeries: meta.defaultSeries, defaultSpread: meta.defaultSpread,
+    });
     expect(parseMacroCsv(serializeDatasetToCsv(data))).toEqual(data);
     for (const years of [1, 3, 5]) {
       const start = recentStartDate(data.rows, years);
@@ -85,10 +100,22 @@ describe("宏观数据资产", () => {
   });
 
   it("跨表同月口径一致，覆盖中美利差变号、美债倒挂、通胀及风险冲击", async () => {
-    const [rates, g3, global] = await Promise.all(macroDatasets.map(meta => loadMacroDataset(meta, readAsset)));
+    const [rates, g3, global, , china, fx] = await Promise.all(macroDatasets.map(meta => loadMacroDataset(meta, readAsset)));
     const monthly = new Map(rates.rows.map(row => [row.date, row.values]));
     for (const { date, values } of global.rows) {
       expect(monthly.get(date)).toMatchObject({ dxy: values.dxy, us_10y: values.us_10y });
+    }
+    for (const { date, values } of china.rows) {
+      expect(monthly.get(date)?.cn_10y).toBe(values.cn_10y);
+    }
+    const quarterEnds = new Map(g3.rows.map(row => [row.date, row.values]));
+    for (const { date, values } of fx.rows) {
+      const [year, month] = date.split("-");
+      if (Number(month) % 3 === 0) {
+        expect(quarterEnds.get(`${year}-Q${Number(month) / 3}`)).toMatchObject({
+          usdjpy: values.usdjpy, eurusd: values.eurusd,
+        });
+      }
     }
     const gap = (date: string) => {
       const row = monthly.get(date)!;
@@ -124,8 +151,6 @@ describe("宏观数据资产", () => {
 describe("看板图表与上传数据", () => {
   it.each(macroDatasets)("$name 的实际配置可由 ECharts 渲染", async meta => {
     const { rows, columns } = await loadMacroDataset(meta, readAsset);
-    const [a, b] = meta.defaultSpread;
-    const spread = computeDerivedSpread(rows.map(r => r.values[a]), rows.map(r => r.values[b]), 100);
     const dates = rows.map(row => row.date);
     for (const width of [270, 1150]) {
       for (const normalized of [false, true]) {
@@ -135,7 +160,15 @@ describe("看板图表与上传数据", () => {
         expect(option.dataZoom).toMatchObject([{ type: "slider" }]);
         draw(option, width, 340);
       }
-      draw(spreadOptions(dates, spread.values, "bp"), width, 245);
+      for (const pair of [meta.defaultSpread, meta.alternativeSpread]) {
+        if (!pair) continue;
+        const [a, b] = pair.map(key => meta.columns.find(c => c.key === key)!);
+        expect(a.unit).toBe(b.unit);
+        const percent = a.unit === "%";
+        const spread = computeDerivedSpread(rows.map(r => r.values[a.key]), rows.map(r => r.values[b.key]),
+          percent ? 100 : 1);
+        draw(spreadOptions(dates, spread.values, percent ? "bp" : a.unit), width, 245);
+      }
     }
     const matrix = computeCorrelationMatrix(columns, rows);
     const svg = draw(correlationOptions(meta.columns, matrix), 670, 505);
