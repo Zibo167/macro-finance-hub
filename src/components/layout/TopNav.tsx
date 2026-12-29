@@ -28,7 +28,7 @@ function Navigation() {
       <Link href="/knowledge/" aria-current={path.startsWith("/knowledge") ? "page" : undefined}>知识库</Link>
       <Link href="/sandbox/" aria-current={path.startsWith("/sandbox") ? "page" : undefined}>实战操演</Link>
       <Link href="/data/" aria-current={path.startsWith("/data") ? "page" : undefined}>数据看板</Link>
-      <span aria-disabled="true">计量工作台<small>R4</small></span>
+      <Link href="/workbench/" aria-current={path.startsWith("/workbench") ? "page" : undefined}>计量工作台</Link>
     </nav>
   );
 }

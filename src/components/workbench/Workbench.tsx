@@ -1,0 +1,163 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Cpu, Database, FileUp, RotateCcw, Zap } from "lucide-react";
+import { PyodideClient } from "@/lib/pyodide/client";
+import type { EngineStatus, ModelRequest } from "@/lib/pyodide/types";
+import { parseMacroCsv, type MacroDataset } from "@/lib/quant/csv";
+import { describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import { ModelPanel } from "./ModelPanel";
+
+export type Source = { data: MacroDataset; meta: DatasetMeta; key: string };
+
+function readTransfer(): Source | null {
+  const raw = sessionStorage.getItem("macro.workbench.csv");
+  if (!raw) return null;
+  const { name, csv, id } = JSON.parse(raw);
+  if (typeof name !== "string" || typeof csv !== "string") throw new Error();
+  const data = parseMacroCsv(csv);
+  const builtin = macroDatasets.find(m => m.id === id && m.columns.every((c, i) => c.key === data.columns[i]));
+  return { data, meta: builtin ?? describeUpload(name, data), key: "dashboard" };
+}
+
+export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
+  const [dashboard, setDashboard] = useState<Source | null>(null);
+  const [upload, setUpload] = useState<Source | null>(null);
+  const [sourceKey, setSourceKey] = useState(macroDatasets[0].id);
+  const [dragging, setDragging] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState<EngineStatus | null>(null);
+  const [client] = useState(() => new PyodideClient(setStatus, setError));
+  const [busy, setBusy] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const ticket = useRef(0);
+
+  useEffect(() => {
+    const fromDashboard = new URLSearchParams(window.location.search).get("from") === "data";
+    try {
+      const saved = readTransfer();
+      setDashboard(saved);
+      if (fromDashboard) {
+        if (!saved) throw new Error();
+        setSourceKey(saved.key);
+      }
+    } catch {
+      if (fromDashboard) setError("无法读取看板样本，请重新送入或直接导入 CSV。");
+    }
+    return () => client.reset();
+  }, [client]);
+
+  const sources = useMemo(() => {
+    const list: Source[] = macroDatasets.map((meta, i) => ({ key: meta.id, meta, data: datasets[i] }));
+    if (dashboard) list.push(dashboard);
+    if (upload) list.push(upload);
+    return list;
+  }, [datasets, dashboard, upload]);
+  const source = sources.find(s => s.key === sourceKey)!;
+  const { rows, columns } = source.data;
+  const loading = status?.stage === "loading-runtime" || status?.stage === "loading-packages";
+
+  function choose(key: string) {
+    ticket.current++;
+    setError("");
+    setSourceKey(key);
+  }
+
+  async function importFile(files: FileList) {
+    const current = ++ticket.current;
+    const file = files[0];
+    if (files.length !== 1 || !/\.csv$/i.test(file.name)) {
+      setError("请一次选择或拖入一个 .csv 文件。");
+      return;
+    }
+    try {
+      const data = parseMacroCsv(await file.text());
+      if (current !== ticket.current) return;
+      const key = "local-" + current;
+      setUpload({ key, data, meta: describeUpload(file.name, data) });
+      choose(key);
+    } catch (caught) {
+      if (current === ticket.current) setError(caught instanceof Error ? caught.message : "无法读取 CSV。");
+    }
+  }
+
+  async function run(request: ModelRequest) {
+    ticket.current++;
+    setBusy(true);
+    setError("");
+    try {
+      return await client.run(request);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="wrap workbench tabular-nums" data-dragging={dragging}
+      onDragOver={event => {
+        if (event.dataTransfer.types.includes("Files")) {
+          event.preventDefault();
+          setDragging(!busy);
+        }
+      }}
+      onDragLeave={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={event => {
+        event.preventDefault();
+        setDragging(false);
+        if (!busy) void importFile(event.dataTransfer.files);
+      }}>
+      <header className="lab-header">
+        <div>
+          <p className="eyebrow">Econometrics Lab</p>
+          <h1 className="editorial">计量工作台</h1>
+        </div>
+        <div className="engine" data-stage={status?.stage}>
+          <Cpu size={19} strokeWidth={1.65} />
+          <div role="status">
+            <strong>Pyodide <span>v0.27.5</span></strong>
+            <p>{status?.message ?? "待机 · 首次运行时联网加载"}</p>
+          </div>
+          {status ? (
+            <button type="button" className="data-link" onClick={() => {
+              client.reset();
+              setError("");
+            }}><RotateCcw size={15} strokeWidth={1.65} />重置引擎</button>
+          ) : (
+            <button type="button" className="data-link" onClick={() => {
+              setError("");
+              try { client.initialize(); } catch { setError("无法启动计算线程，请检查浏览器设置。"); }
+            }}><Zap size={15} strokeWidth={1.65} />预热引擎</button>
+          )}
+          {loading && <progress aria-label="引擎准备进度" max={100} value={status.progress} />}
+        </div>
+      </header>
+      <div className="wb-source">
+        <label><Database size={16} strokeWidth={1.65} />数据源
+          <select value={sourceKey} disabled={busy} onChange={e => choose(e.target.value)}>
+            {sources.map(({ key, meta }) => (
+              <option value={key} key={key}>{key === "dashboard" ? "看板 · " : ""}{meta.name}</option>
+            ))}
+          </select>
+        </label>
+        <input ref={fileInput} hidden type="file" accept=".csv,text/csv" aria-label="选择 CSV 文件"
+          onChange={e => {
+            if (e.target.files?.length) void importFile(e.target.files);
+            e.target.value = "";
+          }} />
+        <button className="data-import" type="button" disabled={busy} onClick={() => fileInput.current?.click()}
+          title="UTF-8 CSV，含 date 日期列与数值列。数据只在本地处理。">
+          <FileUp size={16} strokeWidth={1.65} />导入 CSV <span>或拖放至此</span>
+        </button>
+        <p>
+          <span>{source.meta.frequency === "custom" ? "本地 CSV" :
+            source.meta.frequency === "monthly" ? "教学模拟 · 月度" : "教学模拟 · 季度"}</span>
+          {rows[0].date} 至 {rows.at(-1)!.date}　{rows.length} 期 × {columns.length} 项
+        </p>
+      </div>
+      {error && <p className="data-error" role="alert">{error}</p>}
+      <ModelPanel key={sourceKey} source={source} run={run} busy={busy} loading={loading} />
+    </div>
+  );
+}

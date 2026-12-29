@@ -12,7 +12,7 @@ const roadmap = [
   ["研究知识库", "双学科专题、公式推导与全文检索", "/knowledge/"],
   ["实战操演", "政策模拟、抛补套利与情景测验", "/sandbox/"],
   ["数据看板", "宏观序列对比与利差分析", "/data/"],
-  ["计量工作台", "时间序列建模与实证检验"],
+  ["计量工作台", "时间序列建模与实证检验", "/workbench/"],
 ];
 
 export default async function HomePage() {
@@ -84,22 +84,13 @@ export default async function HomePage() {
         <ol>
           {roadmap.map(([title, description, href], i) => (
             <li key={title}>
-              {href ? (
-                <Link href={href} className="block">
-                  <div className="flex items-center gap-2">
-                    <span>R{i + 1}</span><strong>{title}</strong><small>已上线</small>
-                    <ArrowRight size={15} strokeWidth={1.65} className="ml-auto" />
-                  </div>
-                  <p>{description}</p>
-                </Link>
-              ) : (
-                <>
-                  <div className="flex items-center gap-2">
-                    <span>R{i + 1}</span><strong>{title}</strong><small>规划中</small>
-                  </div>
-                  <p>{description}</p>
-                </>
-              )}
+              <Link href={href} className="block">
+                <div className="flex items-center gap-2">
+                  <span>R{i + 1}</span><strong>{title}</strong><small>已上线</small>
+                  <ArrowRight size={15} strokeWidth={1.65} className="ml-auto" />
+                </div>
+                <p>{description}</p>
+              </Link>
             </li>
           ))}
         </ol>

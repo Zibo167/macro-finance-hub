@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import { init, use, type ECharts } from "echarts/core";
 import type { EChartsOption } from "echarts";
-import { HeatmapChart, LineChart, ScatterChart } from "echarts/charts";
+import { BarChart, HeatmapChart, LineChart, ScatterChart } from "echarts/charts";
 import {
   DataZoomSliderComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent,
   TooltipComponent, VisualMapComponent,
@@ -11,7 +11,7 @@ import {
 import { CanvasRenderer } from "echarts/renderers";
 
 use([
-  LineChart, ScatterChart, HeatmapChart, GridComponent, LegendComponent, MarkAreaComponent,
+  BarChart, LineChart, ScatterChart, HeatmapChart, GridComponent, LegendComponent, MarkAreaComponent,
   MarkLineComponent, TooltipComponent, DataZoomSliderComponent, VisualMapComponent, CanvasRenderer,
 ]);
 

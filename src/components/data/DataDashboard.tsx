@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { CalendarDays, Download, FileDown, FileUp, RotateCcw, TriangleAlert } from "lucide-react";
+import { ArrowRight, CalendarDays, Download, FileDown, FileUp, RotateCcw, TriangleAlert } from "lucide-react";
 import {
   filterRowsByDateRange, parseMacroCsv, recentStartDate, serializeDatasetToCsv, type MacroDataset,
 } from "@/lib/quant/csv";
@@ -151,6 +151,18 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
             </button>
           ))}
         </div>
+        <button type="button" className="data-link ml-auto" title="带入当前区间的全部数值列" onClick={() => {
+          try {
+            sessionStorage.setItem("macro.workbench.csv", JSON.stringify({
+              name: meta.name, id: meta.id, csv: serializeDatasetToCsv({ ...data, rows }),
+            }));
+            window.location.assign("/workbench/?from=data");
+          } catch {
+            setError("会话存储不可用或空间不足，请导出 CSV 后在计量工作台导入。");
+          }
+        }}>
+          送入计量工作台 <ArrowRight size={15} strokeWidth={1.65} />
+        </button>
       </div>
       <Analysis key={upload ? `upload-${upload.version}` : builtin} meta={meta} rows={rows} />
     </div>

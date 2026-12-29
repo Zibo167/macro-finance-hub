@@ -1,0 +1,280 @@
+import type { ModelRequest, Task } from "./types";
+
+// The Worker supplies a JSON string as a global. CSV fields never become Python source.
+const common = `import json
+import math
+import numpy as np
+import pandas as pd
+
+def clean(value):
+    if isinstance(value, dict):
+        return {key: clean(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return clean(value.tolist())
+    if isinstance(value, np.generic):
+        return clean(value.item())
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+def sample(options, minimum, multivariate=False):
+    columns = options["columns"]
+    if not (2 <= len(columns) <= 4 if multivariate else len(columns) == 1):
+        raise ValueError("请按模型要求选择变量。")
+    # 只按当前模型使用的列对齐样本，在差分前剔除不完整观测。
+    frame = pd.DataFrame(options["values"], columns=columns, index=options["dates"],
+                         dtype=float).replace([np.inf, -np.inf], np.nan).dropna()
+    if len(frame) < minimum:
+        raise ValueError(f"去除缺失值后仅有 {len(frame)} 期，至少需要 {minimum} 期完整观测。")
+    if frame.nunique().min() < 2:
+        raise ValueError("所选变量含常数序列，请更换变量或扩大样本。")
+    return frame
+
+def has_variation(series):
+    # 容忍固定步长序列差分时的浮点舍入误差。
+    scale = np.max(np.abs(series))
+    return np.isfinite(scale) and np.ptp(series) > 32 * np.finfo(float).eps * scale
+`;
+
+const adf = `
+from statsmodels.tsa.stattools import adfuller, acf, pacf
+
+def analyze(options):
+    frame = sample(options, 27)
+    values = frame.iloc[:, 0].to_numpy()
+    regression = options["regression"]
+    fixed = options["autolag"] == "fixed"
+    lag = options["lag"] if fixed else None
+    autolag = None if fixed else options["autolag"]
+    maximum = (len(values) - 1) // 2 - 1 - {"c": 1, "ct": 2, "n": 0}[regression]
+    if fixed and not 0 <= lag <= maximum:
+        raise ValueError(f"当前样本与回归设定下，固定滞后请选 0 至 {maximum} 阶。")
+
+    def test(series):
+        if not has_variation(series):
+            raise ValueError("一阶差分为常数，无法进行 ADF 检验。")
+        stat, p, used, n, critical = adfuller(
+            series, regression=regression, maxlag=lag, autolag=autolag)[:5]
+        if not np.isfinite([stat, p]).all():
+            raise ValueError("无法估计单位根统计量，请检查序列变化与滞后阶数。")
+        return dict(statistic=stat, pValue=p, usedLag=used, nObs=n,
+                    criticalValues=critical, isStationary5pct=p < 0.05, values=series,
+                    acf=acf(series, nlags=12, adjusted=False, fft=True)[1:],
+                    pacf=pacf(series, nlags=12, method="ywm")[1:],
+                    bound=1.96 / np.sqrt(len(series)))
+
+    level = test(values)
+    diff = test(np.diff(values))
+    order = "I(0)" if level["isStationary5pct"] else (
+        "I(1)" if diff["isStationary5pct"] else "I(2+)")
+    return dict(task="adf", dates=frame.index.tolist(), level=level,
+                diff=diff, integrationOrder=order)
+`;
+
+const arima = `
+import warnings
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
+
+def analyze(options):
+    frame = sample(options, 16)
+    series = frame.iloc[:, 0].to_numpy()
+    p, d, q, h = (options[key] for key in ("p", "d", "q", "h"))
+    if not (0 <= p <= 3 and 0 <= d <= 2 and 0 <= q <= 2 and 3 <= h <= 24):
+        raise ValueError("请检查 ARIMA 阶数与预测期数。")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ConvergenceWarning)
+        warnings.filterwarnings("ignore", message="Non-.*starting.*parameters.*")
+        fit = ARIMA(series, order=(p, d, q)).fit()
+    forecast = fit.get_forecast(steps=h)
+    lower, upper = np.asarray(forecast.conf_int(alpha=0.05)).T
+    if not np.isfinite([lower, upper, forecast.predicted_mean]).all():
+        raise ValueError("预测区间不可估计，请降低阶数或更换变量。")
+    # 跳过差分模型的初始扩散期，检验自由度扣除 p + q。
+    residuals = fit.resid[d:]
+    fitted = fit.fittedvalues.copy()
+    fitted[:d] = np.nan
+    lag = min(12, max(p + q + 1, len(residuals) // 5))
+    lb = acorr_ljungbox(residuals, lags=[lag], model_df=p + q, return_df=True).iloc[0]
+    if not np.isfinite(lb.lb_pvalue):
+        raise ValueError("残差变化不足，无法进行 Ljung–Box 检验。")
+    parameters = [dict(name=name, coef=coef, stdErr=se, z=z, pValue=prob)
+                  for name, coef, se, z, prob in zip(
+                      fit.param_names, fit.params, fit.bse, fit.zvalues, fit.pvalues)]
+    return dict(task="arima", dates=frame.index.tolist(), parameters=parameters,
+                converged=fit.mle_retvals["converged"], logLikelihood=fit.llf,
+                aic=fit.aic, bic=fit.bic, rmse=np.sqrt(np.mean(residuals ** 2)),
+                mae=np.mean(np.abs(residuals)),
+                ljungBox=dict(lag=lag, statistic=lb.lb_stat, pValue=lb.lb_pvalue),
+                observed=series, fitted=fitted, forecast=forecast.predicted_mean,
+                lower=lower, upper=upper)
+`;
+
+const garch = `
+from scipy.optimize import minimize
+from scipy.signal import lfilter
+from scipy.stats import norm
+from statsmodels.tools.numdiff import approx_hess3
+
+def analyze(options):
+    frame = sample(options, 20)
+    series = frame.iloc[:, 0].to_numpy()
+    if options["transform"] == "pct_return":
+        if series.min() <= 0:
+            raise ValueError("对数收益要求全部观测值大于零，请改用一阶差分。")
+        returns = 100 * np.diff(np.log(series))
+    else:
+        returns = np.diff(series)
+    n = len(returns)
+    center = returns.mean()
+    initial = np.var(returns, ddof=0)
+    if not has_variation(returns) or not np.isfinite(initial) or initial <= 0:
+        raise ValueError("变换后的序列没有有效波动，无法估计 GARCH。")
+    scale = np.sqrt(initial)
+    cap = 0.99899999
+    # 标准化均值和方差参数，按剩余持续性份额参数化 β，严格满足约束。
+    floor = 1.000001e-8 / initial
+    bounds = [(None, None), (floor, None), (0, cap), (0, 1)]
+
+    def unpack(z):
+        m, w, alpha, share = z
+        return center + scale * m, initial * w, alpha, (cap - alpha) * share
+
+    def variance(z):
+        mu, omega, alpha, beta = unpack(z)
+        # σ²[0] 为收益样本方差；其后 σ²[t] = ω + α ε²[t-1] + β σ²[t-1]。
+        base = np.r_[initial, omega + alpha * (returns[:-1] - mu) ** 2]
+        return lfilter([1.0], [1.0, -beta], base)
+
+    def nll(z):
+        mu = unpack(z)[0]
+        v = variance(z)
+        return 0.5 * np.sum(np.log(2 * np.pi * v) + (returns - mu) ** 2 / v)
+
+    fits = []
+    for a, b in [(0.05, 0.91), (0.20, 0.65), (0.35, 0.25), (0.02, 0.08)]:
+        start = [0.0, max(1 - a - b, floor), a, b / (cap - a)]
+        fit = minimize(nll, start, method="L-BFGS-B", bounds=bounds,
+                       options={"ftol": 1e-12, "maxiter": 400, "maxls": 40})
+        if np.isfinite(fit.fun):
+            fits.append(fit)
+    if not fits:
+        raise ValueError("无法得到有限似然值，请检查收益序列。")
+    best = min(fits, key=lambda fit: (not fit.success, fit.fun))
+    z = best.x
+    mu, omega, alpha, beta = unpack(z)
+    persistence = alpha + beta
+    volatility = np.sqrt(variance(z))
+    long_run = np.sqrt(omega / (1 - persistence))
+
+    # 数值 Hessian 只扰动非边界参数，借助 Delta 法还原原始量纲。
+    distance = np.array([np.inf, z[1] - floor, min(alpha, cap - alpha), min(z[3], 1 - z[3])])
+    free = distance > 1e-7
+    free[3] &= cap - alpha > 1e-7
+    def restricted(u):
+        point = z.copy()
+        point[free] = u
+        return nll(point)
+
+    epsilon = np.minimum(1e-4 * np.maximum(1, np.abs(z)), distance / 3)[free]
+    hessian = approx_hess3(z[free], restricted, epsilon=epsilon)
+    jacobian = np.diag([scale, initial, 1.0, cap - alpha])
+    jacobian[3, 2] = -z[3]
+    try:
+        root = np.linalg.cholesky(hessian)
+        se = np.linalg.norm(np.linalg.solve(root, jacobian[:, free].T), axis=0)
+    except np.linalg.LinAlgError:
+        se = np.full(4, np.nan)
+    parameters = []
+    for name, coef, error in zip(["mu", "omega", "alpha", "beta"], unpack(z), se):
+        error = error if error > 0 else None
+        t = coef / error if error else None
+        prob = 2 * norm.sf(abs(t)) if t is not None else None
+        parameters.append(dict(name=name, coef=coef, stdErr=error, t=t, pValue=prob))
+    return dict(task="garch", dates=frame.index[1:].tolist(), parameters=parameters,
+                converged=best.success, persistence=persistence,
+                halfLife=np.log(0.5) / np.log(persistence) if persistence > 0 else 0,
+                unconditionalVolatility=long_run,
+                annualizedVolatility=long_run * np.sqrt(options["periodsPerYear"]),
+                logLikelihood=-best.fun, aic=2 * best.fun + 8,
+                bic=2 * best.fun + 4 * np.log(n), returns=returns,
+                volatility=volatility, standardizedResiduals=(returns - mu) / volatility)
+`;
+
+const cointVar = `
+import statsmodels.api as sm
+from statsmodels.tsa.stattools import adfuller, coint
+from statsmodels.tsa.api import VAR
+
+def analyze(options):
+    frame = sample(options, 27, multivariate=True)
+    if options["y"] == options["x"]:
+        raise ValueError("协整回归的 Y 和 X 必须为不同变量。")
+    y, x = (frame[options[key]].to_numpy() for key in ("y", "x"))
+    ols = sm.OLS(y, sm.add_constant(x)).fit()
+    if ols.rsquared >= 1 - 100 * np.sqrt(np.finfo(float).eps):
+        raise ValueError("两个变量接近完全共线，请更换协整对。")
+    stat, prob, critical = coint(y, x)
+    if not np.isfinite([stat, prob]).all():
+        raise ValueError("无法估计协整统计量，请更换协整对或扩大样本。")
+    eg = dict(statistic=stat, pValue=prob, criticalValues=dict(zip(["1%", "5%", "10%"], critical)),
+              intercept=ols.params[0], slope=ols.params[1],
+              rSquared=ols.rsquared, residuals=ols.resid)
+
+    data = frame.to_numpy()
+    mode = options["mode"]
+    if mode == "auto":
+        level_p = [adfuller(col, regression="c", autolag="AIC")[1] for col in data.T]
+        mode = "level" if max(level_p) < 0.05 else "diff"
+    if mode == "diff":
+        data = np.diff(data, axis=0)
+    if not all(has_variation(col) for col in data.T):
+        raise ValueError("VAR 输入含常数序列，请更换变量或变换方式。")
+    lag = options["lag"]
+    try:
+        model = VAR(data)
+        if lag == "auto":
+            # 同一起始样本比较 1 至 4 阶，跳过仅含截距的零阶模型。
+            scores = model.select_order(maxlags=4).ics["aic"]
+            lag = int(np.argmin(scores[1:]) + 1)
+        fit = model.fit(lag)
+        response = fit.irf(12)
+        paths = response.orth_irfs
+        stderr = response.stderr(orth=True)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("VAR 矩阵奇异，请减少变量、降低阶数或扩大样本。") from exc
+    if not np.isfinite([paths, stderr]).all():
+        raise ValueError("无法估计脉冲响应区间，请降低 VAR 阶数或扩大样本。")
+    irf = dict(orth_irfs=paths, stderr=stderr,
+               lower=paths - 1.96 * stderr, upper=paths + 1.96 * stderr)
+    return dict(task="coint_var", dates=frame.index.tolist(), columns=options["columns"],
+                pearson=frame.corr(method="pearson").to_numpy(),
+                spearman=frame.corr(method="spearman").to_numpy(), coint=eg,
+                lag=lag, mode=mode, stable=fit.is_stable(), irf=irf)
+`;
+
+function program(model: string) {
+  return `${common}${model}
+result = analyze(json.loads(payload_json))
+json.dumps(clean(result), allow_nan=False, ensure_ascii=False)`;
+}
+
+export const pythonScripts: Record<Task, string> = {
+  adf: program(adf),
+  arima: program(arima),
+  garch: program(garch),
+  coint_var: program(cointVar),
+};
+
+export function reproductionCode({ task, payload }: ModelRequest): string {
+  // JSON escaping twice keeps quotes, newlines and backslashes literal in Python.
+  const { dates, values, ...settings } = payload;
+  const encoded = JSON.stringify(JSON.stringify({ ...settings, dates, values }));
+  return `# Pyodide 0.27.5 · statsmodels 0.14.4 · SciPy 1.14.1
+payload_json = ${encoded}
+${pythonScripts[task]}
+print(json.dumps(clean(result), ensure_ascii=False, allow_nan=False, indent=2))`;
+}
