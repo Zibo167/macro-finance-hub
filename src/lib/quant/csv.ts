@@ -1,3 +1,11 @@
+import { metadataComment, readMetadata, spreadValue, withSample, type MetricMetadata } from "./metadata";
+import {
+  auditTimeIndex, isoDate, lastDay, periodBounds, periodEnd, periodStart,
+  TimeIndexConflictError, type TimeIndexAudit,
+} from "./timeIndex";
+
+export { periodEnd, periodStart };
+
 type Observation = number | null;
 
 export type MacroRow = {
@@ -11,6 +19,8 @@ export type MacroDataset = {
   rows: MacroRow[];
   missingCounts: Record<string, number>;
   ignoredColumns?: string[];
+  audit: TimeIndexAudit;
+  metadata?: MetricMetadata;
 };
 
 // Scan logical records so commas, newlines and escaped quotes inside fields survive.
@@ -61,41 +71,9 @@ function parseNumber(field: string): Observation | undefined {
   return Number.isFinite(value) ? value : undefined;
 }
 
-function lastDay(year: number, month: number) {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
-}
-
-function isoDate(year: number, month: number, day: number) {
-  return [String(year).padStart(4, "0"), String(month).padStart(2, "0"), String(day).padStart(2, "0")].join("-");
-}
-
-function periodBounds(label: string) {
-  const match = /^(\d{4})(?:[-/]?(?:Q([1-4])|(\d{1,2})(?:[-/](\d{1,2}))?))?$/i.exec(label);
-  if (match) {
-    const year = Number(match[1]);
-    const quarter = Number(match[2]);
-    const month = quarter ? 3 * quarter - 2 : Number(match[3] ?? 1);
-    const day = Number(match[4] ?? 1);
-    if (year > 0 && month >= 1 && month <= 12 && day >= 1 && day <= lastDay(year, month)) {
-      const start = isoDate(year, month, day);
-      const endMonth = quarter ? quarter * 3 : Number(match[3] ?? 12);
-      const end = match[4] ? start : isoDate(year, endMonth, lastDay(year, endMonth));
-      return { start, end };
-    }
-  }
-  throw new Error(`无效日期「${label}」，请使用 YYYY、YYYY-MM、YYYY-Q1 或 YYYY-MM-DD 格式。`);
-}
-
-export function periodStart(date: string) {
-  return periodBounds(date).start;
-}
-
-export function periodEnd(date: string) {
-  return periodBounds(date).end;
-}
-
 export function parseMacroCsv(rawText: string): MacroDataset {
-  const [header, ...records] = readRecords(rawText);
+  const { csv, metadata } = readMetadata(rawText);
+  const [header, ...records] = readRecords(csv);
   if (!records.length) throw new Error("CSV 至少需要 2 行，包括表头和一行观测值。");
   if (header.includes("") || new Set(header).size !== header.length) {
     throw new Error("CSV 列名不能为空或重复。");
@@ -132,17 +110,41 @@ export function parseMacroCsv(rawText: string): MacroDataset {
     numeric.push({ name, values, missing });
     if (missing < records.length) hasNumber = true;
   });
-  if (!hasNumber) throw new Error("未发现包含有效观测值的数值列，请检查分隔符和数字格式。");
+  // A filtered dashboard export can contain only nulls. Its header still declares the numeric fields.
+  if (!hasNumber && (!metadata || !numeric.length || numeric.some(c => !Object.hasOwn(metadata.units, c.name)))) {
+    throw new Error("未发现包含有效观测值的数值列，请检查分隔符和数字格式。");
+  }
   const columns = numeric.map(column => column.name);
   const missingCounts = Object.fromEntries(numeric.map(column => [column.name, column.missing]));
-  const ordered = records.map((record, index) => {
+  const rawRows = records.map((record, index) => {
     const date = record[dateIndex];
     if (!date) throw new Error(`第 ${index + 2} 条记录缺少日期。`);
     const values = Object.fromEntries(numeric.map(column => [column.name, column.values[index]]));
-    return { start: periodStart(date), row: { date, values } };
+    return { date, values };
   });
-  ordered.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
-  return { dateColumn: header[dateIndex], columns, rows: ordered.map(item => item.row), missingCounts, ignoredColumns };
+  const audit = auditTimeIndex(rawRows, columns);
+  if (audit.duplicates.length) throw new TimeIndexConflictError(audit.duplicates);
+  audit.wasUnsorted ||= metadata?.sourceWasUnsorted === true;
+  const rows = orderedRows(rawRows);
+  return { dateColumn: header[dateIndex], columns, rows, missingCounts, ignoredColumns, audit,
+    metadata: metadata && withSample(metadata, rows) };
+}
+
+function orderedRows(rows: readonly MacroRow[]): MacroRow[] {
+  return rows.map(row => ({ row, start: periodStart(row.date) }))
+    .sort((a, b) => a.start.localeCompare(b.start)).map(item => item.row);
+}
+
+// Re-audit the visible range, retaining nulls so the workbench can select columns later.
+export function selectDataset(data: MacroDataset, rows: MacroRow[]): MacroDataset {
+  const audit = auditTimeIndex(rows, data.columns);
+  if (audit.duplicates.length) throw new TimeIndexConflictError(audit.duplicates);
+  const ordered = audit.wasUnsorted ? orderedRows(rows) : rows;
+  audit.wasUnsorted ||= data.audit.wasUnsorted;
+  const metadata = data.metadata && withSample(data.metadata, ordered);
+  if (metadata && audit.wasUnsorted) metadata.sourceWasUnsorted = true;
+  const missingCounts = Object.fromEntries(data.columns.map(key => [key, audit.missingByColumn[key].length]));
+  return { ...data, rows: ordered, audit, missingCounts, metadata };
 }
 
 // Include a monthly or quarterly observation whenever its period overlaps the selection.
@@ -210,10 +212,7 @@ export function computeSeriesStats(values: readonly Observation[]) {
 }
 
 export function computeDerivedSpread(seriesA: readonly Observation[], seriesB: readonly Observation[], multiplier = 1) {
-  const values = seriesA.map((a, i) => {
-    const b = seriesB[i];
-    return isValid(a) && isValid(b) ? finiteOrNull((a - b) * multiplier) : null;
-  });
+  const values = seriesA.map((a, i) => spreadValue(a, seriesB[i], multiplier));
   const { count, latest, mean, min, max } = computeSeriesStats(values);
   const negativeCount = values.filter(value => value !== null && value < 0).length;
   return { values, latest, mean, min, max, negativeRatio: count ? negativeCount / count : null };
@@ -264,8 +263,10 @@ function escapeCsv(field: string) {
   return /[",\r\n]/.test(field) ? `"${field.replaceAll('"', '""')}"` : field;
 }
 
-export function serializeDatasetToCsv({ dateColumn, columns, rows }: MacroDataset): string {
+export function serializeDatasetToCsv(data: MacroDataset): string {
+  const { dateColumn, columns, rows, metadata } = selectDataset(data, data.rows);
   const lines = [[dateColumn, ...columns].map(escapeCsv).join(",")];
+  if (metadata) lines.unshift(metadataComment(metadata));
   for (const { date, values } of rows) {
     const fields = columns.map(key => isValid(values[key]) ? String(values[key]) : "");
     lines.push([escapeCsv(date), ...fields].join(","));

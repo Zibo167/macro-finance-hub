@@ -1,3 +1,5 @@
+import type { MetricMetadata } from "./metadata";
+
 /** Rates and gaps are decimals. Maturities and the Nelson–Siegel scale are in years. */
 export interface MoneyMultiplierInput {
   currencyRatio: number;
@@ -235,20 +237,79 @@ export interface CentralBankPolicyInput extends MoneyMultiplierInput {
   lambda?: number;
 }
 
-export interface CentralBankPolicyResult {
+export const steadyPolicy = Object.freeze({
+  demandReserveRatio: 0.1, policyRate: 0.0275, inflationExpectation: 0.02, outputGap: 0,
+  currencyRatio: 0.12, excessReserveRatio: 0.015, monetaryBase: 40,
+} satisfies CentralBankPolicyInput);
+
+export const policyPresets = [
+  ["基准稳健", steadyPolicy],
+  ["激进加息抗通胀", { ...steadyPolicy, policyRate: 0.065, inflationExpectation: 0.03, outputGap: 0.01 }],
+  ["全面降准稳增长", { ...steadyPolicy, demandReserveRatio: 0.095 }],
+  ["滞胀冲击", { ...steadyPolicy, policyRate: 0.045, inflationExpectation: 0.06, outputGap: -0.035 }],
+] as const;
+
+export function classifyCurveSlope(spreadBps: number) {
+  finite("spreadBps", spreadBps);
+  return spreadBps < 0 ? "倒挂" : spreadBps < 25 ? "较平坦" : spreadBps < 100 ? "正常" : "较陡峭";
+}
+
+/** The label identifies a comparison date or an explicitly named scenario. */
+export function compareCurveSlope(currentBps: number, baseline: { label: string; spreadBps: number }) {
+  const label = baseline.label.trim();
+  if (!label) throw new RangeError("比较利差时请明确基期日期或基准情景。");
+  const delta = finite("changeBps", finite("currentBps", currentBps) - finite("baseline", baseline.spreadBps));
+  // Subtracting rates before converting to bp can magnify roundoff even near a zero spread.
+  const tolerance = Number.EPSILON * Math.max(10_000, Math.abs(currentBps), Math.abs(baseline.spreadBps));
+  const changeBps = Math.abs(delta) <= tolerance ? 0 : delta;
+  return {
+    baseline: { label, spreadBps: baseline.spreadBps },
+    changeBps,
+    direction: changeBps > 0 ? "走陡" : changeBps < 0 ? "走平" : "不变",
+  } as const;
+}
+
+export interface CurveResult {
+  params: NelsonSiegelParams;
+  curve: NelsonSiegelPoint[];
+  spread10Y2Y: number;
+  spreadBps: number;
+  curveShape: ReturnType<typeof classifyCurveSlope>;
+  metadata: MetricMetadata;
+}
+
+export interface CentralBankPolicyResult extends CurveResult {
   multiplier: number;
   moneySupply: number;
   taylorTargetRate: number;
   /** Actual policy rate less the rule-implied rate, in basis points. */
   policyDeviationBps: number;
-  params: NelsonSiegelParams;
-  curve: NelsonSiegelPoint[];
-  spread10Y2Y: number;
-  spreadBps: number;
-  curveShape: "陡峭化" | "正常" | "平坦化" | "倒挂";
 }
 
 const quarterlyMaturities = Array.from({ length: 120 }, (_, index) => (index + 1) / 4);
+
+export function calculateScenarioCurve(
+  params: NelsonSiegelParams,
+  scenario: Pick<MetricMetadata, "label" | "source" | "assumptions"> & {
+    kind: "article" | "policy";
+    parameters?: Record<string, number>;
+  },
+): CurveResult {
+  const { points, spread10Y2Y } = buildNelsonSiegelCurve(quarterlyMaturities, params);
+  const spreadBps = finite("spreadBps", spread10Y2Y * 10_000);
+  const parameters = { ...scenario.parameters, ...params };
+  const units = Object.fromEntries(Object.keys(parameters).map(key =>
+    [key, key === "monetaryBase" ? "万亿元" : key === "lambda" ? "年" : "小数"] as const));
+  return {
+    params, curve: points, spread10Y2Y, spreadBps, curveShape: classifyCurveSlope(spreadBps),
+    metadata: {
+      ...scenario, parameters,
+      version: "nelson-siegel-v1", sample: null, observationDate: null,
+      units: { ...units, tau: "年", yield: "小数", forward: "小数", spread10Y2Y: "小数", spreadBps: "bp" },
+      transformation: "Nelson–Siegel 连续复利零息即期利率，10Y−2Y = (y(10) − y(2)) × 10000 bp，先相减再舍入。",
+    },
+  };
+}
 
 export function simulateCentralBankPolicy(input: CentralBankPolicyInput): CentralBankPolicyResult {
   const {
@@ -257,20 +318,30 @@ export function simulateCentralBankPolicy(input: CentralBankPolicyInput): Centra
   } = input;
   const { multiplier, moneySupply } = calculateMoneyMultiplier(input);
   if (moneySupply === undefined) throw new RangeError("政策模拟需要基础货币 monetaryBase");
+  const weights = { inflationWeight: 0.5, outputWeight: 0.5, curvatureWeight: 0.6 };
   const { targetRate } = calculateTaylorRule({
     neutralRealRate, inflationRate: inflationExpectation, targetInflation, outputGap,
+    inflationWeight: weights.inflationWeight, outputWeight: weights.outputWeight,
   });
   const deviation = finite("policyRate", policyRate) - targetRate;
   const beta0 = neutralRealRate + inflationExpectation + finite("termPremium", termPremium);
   // Teaching calibration: tightening relative to Taylor raises intermediate yields.
-  const params = { beta0, beta1: policyRate - beta0, beta2: 0.6 * deviation, lambda };
-  const { points, spread10Y2Y } = buildNelsonSiegelCurve(quarterlyMaturities, params);
-  const spreadBps = finite("spreadBps", spread10Y2Y * 10_000);
+  const params = { beta0, beta1: policyRate - beta0, beta2: weights.curvatureWeight * deviation, lambda };
+  const scenario = policyPresets.find(([, preset]) =>
+    Object.keys(input).length === Object.keys(preset).length &&
+    (Object.keys(preset) as (keyof typeof steadyPolicy)[]).every(key => input[key] === preset[key]));
+  const curve = calculateScenarioCurve(params, {
+    kind: "policy", label: `政策情景 · 零息即期 · ${scenario?.[0] ?? "自定义"}`,
+    source: "/sandbox/ 货币银行学 · 央行政策与利率模拟器",
+    parameters: {
+      ...input, neutralRealRate, targetInflation, termPremium, ...weights,
+      timeDepositRatio: input.timeDepositRatio ?? 0, timeReserveRatio: input.timeReserveRatio ?? 0,
+    },
+    assumptions: "教学情景。利率和缺口用小数，基础货币用万亿元。短端取政策利率，长端为中性实际利率加通胀预期与期限溢价，曲率取政策利率偏离泰勒目标的 0.6 倍。",
+  });
   return {
+    ...curve,
     multiplier, moneySupply, taylorTargetRate: targetRate,
     policyDeviationBps: finite("policyDeviationBps", deviation * 10_000),
-    params, curve: points, spread10Y2Y, spreadBps,
-    curveShape: spreadBps < 0 ? "倒挂" : spreadBps < 25 ? "平坦化"
-      : spreadBps < 100 ? "正常" : "陡峭化",
   };
 }

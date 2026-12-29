@@ -56,7 +56,7 @@ function line(values: readonly (number | null)[], digits: number, unit: string):
 }
 
 export function seriesOptions(
-  columns: readonly MacroColumn[], rows: readonly MacroRow[], normalized: boolean,
+  columns: readonly MacroColumn[], rows: readonly MacroRow[], normalized: boolean, watermark?: string,
 ): EChartsOption {
   const left = columns.filter(c => normalized || c.axis === "left");
   const right = columns.filter(c => !normalized && c.axis === "right");
@@ -75,6 +75,14 @@ export function seriesOptions(
   if (!columns.length) yAxis.push({ type: "value", show: false });
 
   return {
+    ...(watermark ? {
+      title: {
+        subtext: watermark,
+        right: 12,
+        top: 0,
+        subtextStyle: { color: ink.muted, fontSize: 11 },
+      },
+    } : {}),
     grid: { top: 36, left: 42, right: 42, bottom: 65 },
     tooltip: crosshair,
     xAxis: timeAxis(rows.map(r => r.date)), yAxis,
@@ -97,12 +105,20 @@ export function seriesOptions(
 }
 
 export function spreadOptions(
-  dates: readonly string[], values: readonly (number | null)[], unit: string,
+  dates: readonly string[], values: readonly (number | null)[], unit: string, watermark?: string,
 ): EChartsOption {
   // Paint the continuous path by its y coordinate. A single path preserves the exact
   // linear crossing, even when the two observations have very different magnitudes.
   const bound = 2 * values.reduce<number>((max, value) => Math.max(max, Math.abs(value ?? 0)), 1);
   return {
+    ...(watermark ? {
+      title: {
+        subtext: watermark,
+        right: 12,
+        top: 0,
+        subtextStyle: { color: ink.muted, fontSize: 11 },
+      },
+    } : {}),
     grid: { top: 35, left: 46, right: 32, bottom: 31 },
     tooltip: crosshair,
     xAxis: timeAxis(dates), yAxis: valueAxis(unit, "left"),

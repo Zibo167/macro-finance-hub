@@ -1,3 +1,5 @@
+import { samplePython } from "./sample";
+import { selectionComment } from "./modelData";
 import type { ModelRequest, Task } from "./types";
 
 // The Worker supplies a JSON string as a global. CSV fields never become Python source.
@@ -19,58 +21,126 @@ def clean(value):
         return None
     return value
 
-def sample(options, minimum, multivariate=False):
-    columns = options["columns"]
-    if not (2 <= len(columns) <= 4 if multivariate else len(columns) == 1):
-        raise ValueError("请按模型要求选择变量。")
-    # 只按当前模型使用的列对齐样本，在差分前剔除不完整观测。
-    frame = pd.DataFrame(options["values"], columns=columns, index=options["dates"],
-                         dtype=float).replace([np.inf, -np.inf], np.nan).dropna()
-    if len(frame) < minimum:
-        raise ValueError(f"去除缺失值后仅有 {len(frame)} 期，至少需要 {minimum} 期完整观测。")
-    if frame.nunique().min() < 2:
-        raise ValueError("所选变量含常数序列，请更换变量或扩大样本。")
-    return frame
-
 def has_variation(series):
     # 容忍固定步长序列差分时的浮点舍入误差。
     scale = np.max(np.abs(series))
     return np.isfinite(scale) and np.ptp(series) > 32 * np.finfo(float).eps * scale
+
+def model_metadata(options, result, selection):
+    source = options.get("metadata")
+    if source is None:
+        return None
+    task = result["task"]
+    strategy = selection["strategy"]
+    segmented = strategy == "segmented-diff"
+    interval = None if segmented else selection["intervals"][0]
+    params = dict(source["parameters"], task=task, strategy=strategy)
+    units = dict(source["units"])
+    if segmented:
+        transform = "各连续区间内单独作一阶差分，未拟合模型"
+        if "%" in units.values():
+            transform += "。百分数列的差分单位为百分点"
+    elif task == "adf":
+        transform = "原序列与一阶差分分别作 ADF 检验，按左尾临界值判定"
+    elif task == "arima":
+        params.update(p=options["p"], d=result["d"], q=options["q"], h=options["h"], requestedD=options["d"])
+        transform = f"ARIMA 模型内差分 {result['d']} 次，预测还原至原序列单位"
+    elif task == "coint_var":
+        params.update(y=options["y"], x=options["x"], mode=result["mode"], lag=result["lag"],
+                      requestedMode=options["mode"], requestedLag=options["lag"])
+        transform = "水平回归，VAR 输入为" + ("原序列" if result["mode"] == "level" else "一阶差分")
+    else:
+        params.update(periodsPerYear=options["periodsPerYear"], transform=options["transform"])
+        returns = options["transform"] == "pct_return"
+        transform = "对数收益率 × 100" if returns else "一阶差分"
+        unit = units.get(options["columns"][0], "")
+        units["volatility"] = "%" if returns else ("个百分点" if unit == "%" else unit)
+    if not segmented:
+        evidence = result if task == "adf" else result.get("adfEvidence")
+        if task == "coint_var":
+            evidence = result["integrationEvidence"][options["y"]]
+        if evidence:
+            params.update(adfRegression=evidence["regression"], adfAutolag=evidence["autolag"])
+            if evidence["lag"] is not None:
+                params["adfLag"] = evidence["lag"]
+    metadata = dict(source, sample=interval, parameters=params, units=units,
+                    transformation=source["transformation"] + "。" + transform)
+    if source.get("spread"):
+        metadata["spread"] = dict(source["spread"], sample=interval)
+    return metadata
+`;
+
+const adfCore = `
+from statsmodels.tsa.stattools import adfuller
+
+def critical_test(stat, p, critical):
+    if not np.isfinite([stat, p, *critical.values()]).all() or not 0 <= p <= 1:
+        raise ValueError("统计量、临界值或近似 p 值无效，请检查序列与滞后阶数。")
+    # 左尾，比较未舍入值。近似 p 值只作对照。
+    reject = bool(stat < critical["5%"])
+    stars = "***" if stat < critical["1%"] else "**" if reject else "*" if stat < critical["10%"] else ""
+    return dict(statistic=stat, pValue=p, criticalValues=critical, reject5pct=reject, stars=stars)
+
+def adf_decision(stat, p, critical, form):
+    result = critical_test(stat, p, critical)
+    reject = result["reject5pct"]
+    different = reject != bool(p < 0.05)
+    explanation = None
+    if different:
+        verdict = "拒绝" if reject else "仍不能拒绝" if form == "一阶差分" else "不能拒绝"
+        explanation = (f"临界结果。按 5% 临界值，{form}{verdict}单位根。请检查滞后阶数与趋势项。"
+                       "近似 p 值与样本临界值的判断不同，以未舍入统计量是否严格小于临界值为准。")
+    return dict(**result, isStationary5pct=reject, disagreement=different, explanation=explanation)
+
+def integration(values, settings):
+    regression = settings.get("regression", "c")
+    rule = settings.get("autolag", "AIC")
+    fixed = rule == "fixed"
+    lag = settings.get("lag") if fixed else None
+    maximum = (len(values) - 1) // 2 - 1 - {"c": 1, "ct": 2, "n": 0}[regression]
+    if fixed and (type(lag) is not int or not 0 <= lag <= maximum):
+        raise ValueError(f"当前样本与回归设定下，固定滞后请选 0 至 {maximum} 阶。")
+
+    def test(series, form):
+        if not has_variation(series):
+            raise ValueError(f"{form}为常数，无法进行 ADF 检验。")
+        stat, p, used, n, critical = adfuller(
+            series, regression=regression, maxlag=lag, autolag=None if fixed else rule)[:5]
+        return dict(**adf_decision(stat, p, critical, form), usedLag=used, nObs=n)
+
+    level = test(values, "原序列")
+    diff = test(np.diff(values), "一阶差分")
+    order = "I(0)" if level["reject5pct"] else "I(1)" if diff["reject5pct"] else "undetermined"
+    warning = ("原序列与一阶差分均未拒绝单位根，未检验二阶差分。请检查趋势项与结构变化。"
+               if order == "undetermined" else None)
+    return dict(regression=regression, autolag=rule, lag=lag, sampleSize=len(values),
+                level=level, diff=diff, integrationOrder=order, warning=warning,
+                orderLabel="单整阶数未定" if warning else order)
 `;
 
 const adf = `
-from statsmodels.tsa.stattools import adfuller, acf, pacf
+from statsmodels.tsa.stattools import acf, pacf
 
-def analyze(options):
-    frame = sample(options, 27)
+def analyze(options, frame):
+    validate_sample(frame, 27)
     values = frame.iloc[:, 0].to_numpy()
-    regression = options["regression"]
-    fixed = options["autolag"] == "fixed"
-    lag = options["lag"] if fixed else None
-    autolag = None if fixed else options["autolag"]
-    maximum = (len(values) - 1) // 2 - 1 - {"c": 1, "ct": 2, "n": 0}[regression]
-    if fixed and not 0 <= lag <= maximum:
-        raise ValueError(f"当前样本与回归设定下，固定滞后请选 0 至 {maximum} 阶。")
+    current = integration(values, options)
+    comparisons = [current]
+    for regression, rule in [("c", "AIC"), ("c", "BIC"), ("ct", "AIC")]:
+        if (regression, rule) != (current["regression"], current["autolag"]):
+            comparisons.append(integration(values, dict(regression=regression, autolag=rule)))
 
-    def test(series):
-        if not has_variation(series):
-            raise ValueError("一阶差分为常数，无法进行 ADF 检验。")
-        stat, p, used, n, critical = adfuller(
-            series, regression=regression, maxlag=lag, autolag=autolag)[:5]
-        if not np.isfinite([stat, p]).all():
-            raise ValueError("无法估计单位根统计量，请检查序列变化与滞后阶数。")
-        return dict(statistic=stat, pValue=p, usedLag=used, nObs=n,
-                    criticalValues=critical, isStationary5pct=p < 0.05, values=series,
+    def diagnostic(test, series):
+        return dict(**test, values=series,
                     acf=acf(series, nlags=12, adjusted=False, fft=True)[1:],
                     pacf=pacf(series, nlags=12, method="ywm")[1:],
                     bound=1.96 / np.sqrt(len(series)))
 
-    level = test(values)
-    diff = test(np.diff(values))
-    order = "I(0)" if level["isStationary5pct"] else (
-        "I(1)" if diff["isStationary5pct"] else "I(2+)")
-    return dict(task="adf", dates=frame.index.tolist(), level=level,
-                diff=diff, integrationOrder=order)
+    result = dict(**current, task="adf", dates=frame.index.tolist(), comparisons=comparisons,
+                  selectionNote="请依据经济机制与残差诊断选择设定，避免只挑显著结果。")
+    result.update(level=diagnostic(current["level"], values),
+                  diff=diagnostic(current["diff"], np.diff(values)))
+    return result
 `;
 
 const arima = `
@@ -79,10 +149,17 @@ from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.tools.sm_exceptions import ConvergenceWarning
 
-def analyze(options):
-    frame = sample(options, 16)
+def analyze(options, frame):
+    validate_sample(frame, 27 if options["d"] == "auto" else 16)
     series = frame.iloc[:, 0].to_numpy()
     p, d, q, h = (options[key] for key in ("p", "d", "q", "h"))
+    evidence = None
+    if d == "auto":
+        evidence = integration(series, options.get("adfSettings", {}))
+        if evidence["integrationOrder"] == "undetermined":
+            explanation = "".join(evidence[form]["explanation"] or "" for form in ("level", "diff"))
+            raise ValueError("单整阶数未定，不能自动选取 ARIMA 差分阶数。" + evidence["warning"] + explanation)
+        d = 0 if evidence["level"]["reject5pct"] else 1
     if not (0 <= p <= 3 and 0 <= d <= 2 and 0 <= q <= 2 and 3 <= h <= 24):
         raise ValueError("请检查 ARIMA 阶数与预测期数。")
     with warnings.catch_warnings():
@@ -104,7 +181,7 @@ def analyze(options):
     parameters = [dict(name=name, coef=coef, stdErr=se, z=z, pValue=prob)
                   for name, coef, se, z, prob in zip(
                       fit.param_names, fit.params, fit.bse, fit.zvalues, fit.pvalues)]
-    return dict(task="arima", dates=frame.index.tolist(), parameters=parameters,
+    return dict(task="arima", d=d, adfEvidence=evidence, dates=frame.index.tolist(), parameters=parameters,
                 converged=fit.mle_retvals["converged"], logLikelihood=fit.llf,
                 aic=fit.aic, bic=fit.bic, rmse=np.sqrt(np.mean(residuals ** 2)),
                 mae=np.mean(np.abs(residuals)),
@@ -119,8 +196,8 @@ from scipy.signal import lfilter
 from scipy.stats import norm
 from statsmodels.tools.numdiff import approx_hess3
 
-def analyze(options):
-    frame = sample(options, 20)
+def analyze(options, frame):
+    validate_sample(frame, 20)
     series = frame.iloc[:, 0].to_numpy()
     if options["transform"] == "pct_return":
         if series.min() <= 0:
@@ -206,31 +283,47 @@ def analyze(options):
 
 const cointVar = `
 import statsmodels.api as sm
-from statsmodels.tsa.stattools import adfuller, coint
+from statsmodels.tsa.stattools import coint
 from statsmodels.tsa.api import VAR
 
-def analyze(options):
-    frame = sample(options, 27, multivariate=True)
-    if options["y"] == options["x"]:
-        raise ValueError("协整回归的 Y 和 X 必须为不同变量。")
-    y, x = (frame[options[key]].to_numpy() for key in ("y", "x"))
+def analyze(options, frame):
+    validate_sample(frame, 27, multivariate=True)
+    names = options["columns"]
+    pair = [options["y"], options["x"]]
+    if pair[0] == pair[1] or not set(pair).issubset(names):
+        raise ValueError("协整回归的 Y 和 X 必须为所选列中的不同变量。")
+    evidence = {key: integration(frame[key].to_numpy(), options.get("adfSettings", {})) for key in names}
+    eligible = all(evidence[key]["integrationOrder"] == "I(1)" for key in pair)
+    warning = None if eligible else (
+        "标准 Engle–Granger 协整检验前提未满足。所选两列未同时判为 I(1)，"
+        "仅报告水平回归描述，不推断长期均衡关系。")
+    y, x = (frame[key].to_numpy() for key in pair)
     ols = sm.OLS(y, sm.add_constant(x)).fit()
     if ols.rsquared >= 1 - 100 * np.sqrt(np.finfo(float).eps):
         raise ValueError("两个变量接近完全共线，请更换协整对。")
-    stat, prob, critical = coint(y, x)
-    if not np.isfinite([stat, prob]).all():
-        raise ValueError("无法估计协整统计量，请更换协整对或扩大样本。")
-    eg = dict(statistic=stat, pValue=prob, criticalValues=dict(zip(["1%", "5%", "10%"], critical)),
-              intercept=ols.params[0], slope=ols.params[1],
+    eg = dict(statistic=None, intercept=ols.params[0], slope=ols.params[1],
               rSquared=ols.rsquared, residuals=ols.resid)
+    if eligible:
+        stat, prob, critical = coint(y, x)
+        eg.update(critical_test(stat, prob, dict(zip(["1%", "5%", "10%"], critical))))
 
     data = frame.to_numpy()
     mode = options["mode"]
     if mode == "auto":
-        level_p = [adfuller(col, regression="c", autolag="AIC")[1] for col in data.T]
-        mode = "level" if max(level_p) < 0.05 else "diff"
+        mode = "level" if all(e["level"]["reject5pct"] for e in evidence.values()) else "diff"
+    if mode not in ("level", "diff"):
+        raise ValueError("请选择有效的 VAR 输入变换。")
     if mode == "diff":
         data = np.diff(data, axis=0)
+    uncertain = [key for key in names if evidence[key]["integrationOrder"] == "undetermined"]
+    dates = frame.index.tolist()
+    transformation = dict(requested=options["mode"], mode=mode, shockOrder=names,
+        strategy=options.get("gapStrategy", "continuous"),
+        interval=dict(start=dates[0], end=dates[-1], count=len(frame)),
+        inputInterval=dict(start=dates[int(mode == "diff")], end=dates[-1], count=len(data)),
+        interpretation="Cholesky 正交冲击依赖变量排序，不能直接推断因果关系。",
+        warning=("、".join(uncertain) + " 单整阶数未定，请检查趋势项与结构变化，谨慎解释 VAR。")
+                if uncertain else None)
     if not all(has_variation(col) for col in data.T):
         raise ValueError("VAR 输入含常数序列，请更换变量或变换方式。")
     lag = options["lag"]
@@ -253,20 +346,31 @@ def analyze(options):
     return dict(task="coint_var", dates=frame.index.tolist(), columns=options["columns"],
                 pearson=frame.corr(method="pearson").to_numpy(),
                 spearman=frame.corr(method="spearman").to_numpy(), coint=eg,
+                integrationEvidence=evidence, cointegrationPrerequisiteMet=eligible,
+                cointegrationWarning=warning, varTransform=transformation,
                 lag=lag, mode=mode, stable=fit.is_stable(), irf=irf)
 `;
 
-function program(model: string) {
-  return `${common}${model}
-result = analyze(json.loads(payload_json))
+function program(task: Task, model: string) {
+  return `${common}${samplePython}${task === "garch" ? "" : adfCore}${model}
+options = json.loads(payload_json)
+frame, selection = prepare_sample(options)
+if frame is None:
+    result = dict(task="${task}", kind="segmented-diff")
+else:
+    result = analyze(options, frame)
+    result["kind"] = "model"
+result["sample"] = selection
+result["sourceMetadata"] = options.get("metadata")
+result["metadata"] = model_metadata(options, result, selection)
 json.dumps(clean(result), allow_nan=False, ensure_ascii=False)`;
 }
 
 export const pythonScripts: Record<Task, string> = {
-  adf: program(adf),
-  arima: program(arima),
-  garch: program(garch),
-  coint_var: program(cointVar),
+  adf: program("adf", adf),
+  arima: program("arima", arima),
+  garch: program("garch", garch),
+  coint_var: program("coint_var", cointVar),
 };
 
 export function reproductionCode({ task, payload }: ModelRequest): string {
@@ -274,6 +378,7 @@ export function reproductionCode({ task, payload }: ModelRequest): string {
   const { dates, values, ...settings } = payload;
   const encoded = JSON.stringify(JSON.stringify({ ...settings, dates, values }));
   return `# Pyodide 0.27.5 · statsmodels 0.14.4 · SciPy 1.14.1
+${selectionComment(payload)}
 payload_json = ${encoded}
 ${pythonScripts[task]}
 print(json.dumps(clean(result), ensure_ascii=False, allow_nan=False, indent=2))`;

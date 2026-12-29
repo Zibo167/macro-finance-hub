@@ -1,4 +1,5 @@
-import { parseMacroCsv, type MacroDataset } from "./csv";
+import { computeDerivedSpread, parseMacroCsv, selectDataset, type MacroDataset, type MacroRow } from "./csv";
+import { normalizeMetadata, withSample, type MetricMetadata, type SpreadDefinition } from "./metadata";
 
 export type MacroColumn = {
   key: string;
@@ -163,19 +164,99 @@ export async function loadMacroDataset(meta: DatasetMeta, readText = fetchText):
     meta.columns.some((column, index) => column.key !== data.columns[index])) {
     throw new Error(`${meta.name}的日期列或指标与数据集清单不符`);
   }
-  return data;
+  return annotateDataset(data, meta);
 }
 
 export function describeUpload(name: string, data: MacroDataset): DatasetMeta {
   const known = macroDatasets.flatMap(meta => meta.columns);
-  const columns = data.columns.map((key, index) =>
-    known.find(item => item.key === key) ?? column(key, key, "", index === 1 ? "right" : "left", 4));
+  const columns = data.columns.map((key, index) => {
+    const base = known.find(item => item.key === key) ?? column(key, key, "", index === 1 ? "right" : "left", 4);
+    const units = data.metadata?.units;
+    return units && Object.hasOwn(units, key) ? { ...base, unit: units[key] } : base;
+  });
   const matching = macroDatasets.find(meta => meta.columns.every(item => data.columns.includes(item.key)));
+  const spread = data.metadata?.spread;
+  const pair: [string, string] | null = spread && spread.left !== spread.right &&
+    [spread.left, spread.right].every(key => data.columns.includes(key))
+    ? [spread.left, spread.right]
+    : matching?.defaultSpread ?? (data.columns.length > 1 ? [data.columns[0], data.columns[1]] : null);
+  const alternative = matching?.alternativeSpread;
   return {
     id: "upload", name, frequency: "custom", path: "", dateColumn: data.dateColumn, columns,
     description: "仅在本机浏览器中解析。",
     defaultSeries: matching?.defaultSeries ?? data.columns.slice(0, 2),
-    defaultSpread: matching?.defaultSpread ?? (data.columns.length > 1 ? [data.columns[0], data.columns[1]] : null),
-    alternativeSpread: matching?.alternativeSpread,
+    defaultSpread: pair,
+    alternativeSpread: alternative && pair && pair[0] === alternative[0] && pair[1] === alternative[1]
+      ? matching.defaultSpread : alternative,
   };
+}
+
+// These are constraints of the teaching scenarios. No historical prices or generator seeds are inferred.
+const scenarioAssumptions: Record<string, string> = {
+  us_cn_rates_fx_monthly: "按月模拟政策利率、通胀和汇率路径，包含美债长短端倒挂区间。美债列为教学利率，无日值聚合。",
+  g3_policy_inflation_quarterly: "按季度模拟三地政策和通胀周期，美元兑日元与欧元兑美元按季度末月份与月表对齐。",
+  global_liquidity_em_monthly: "模拟波动率与新兴市场利差的联动。美元指数与美债长端沿用中美利率样本。",
+  fed_balance_sheet_liquidity_monthly: "净流动性为总资产减 TGA 和 ON RRP。2018 年 4 月前以模拟隔夜回购利率代替 SOFR。",
+  china_credit_macro_monthly: "全期统一假设模拟 M1，2019 年 8 月前 LPR 使用旧机制口径。",
+  fx_carry_volatility_monthly: "模拟墨日套息月收益，近似为比索兑日元对数涨幅百分数加上月墨日利差 bp 除以 1200。",
+};
+
+export function spreadDefinition(a: MacroColumn, b: MacroColumn, convert = false): SpreadDefinition {
+  const bothPercent = a.unit === "%" && b.unit === "%";
+  const multiplier = convert || bothPercent ? 100 : 1;
+  const unit = multiplier === 100 ? "bp" : a.unit && a.unit === b.unit ? a.unit : "原值";
+  const assumption = convert && !bothPercent ? "按用户指定将两列视为百分数，" : "";
+  return {
+    left: a.key, right: b.key, multiplier, unit, sample: null,
+    transformation: assumption + "(" + a.key + " − " + b.key + ") × " + multiplier + "，仅使用同一期成对有效观测",
+  };
+}
+
+export function annotateDataset(data: MacroDataset, meta: DatasetMeta): MacroDataset {
+  const upload = meta.frequency === "custom";
+  const units = Object.fromEntries(meta.columns.map(c => [c.key, c.unit]));
+  const metadata: MetricMetadata = data.metadata ?? {
+    kind: upload ? "upload" : "simulation",
+    label: upload ? "本地 CSV" : "教学模拟 · " + meta.name,
+    source: upload ? meta.name : meta.path,
+    version: upload ? "本地文件，版本未提供" : "84ed514",
+    parameters: { frequency: data.audit.frequency ?? "unknown", dataset: meta.id },
+    units, transformation: "按日期升序保留原列原值，空值不插补",
+    sample: null, observationDate: null,
+    assumptions: upload ? "用户提供，未核实历史出处。已知列名沿用站内单位，其他列按原值处理。"
+      : scenarioAssumptions[meta.id] + " 教学模拟，不代表历史观测。",
+  };
+  const [a, b] = (meta.defaultSpread ?? []).map(key => meta.columns.find(c => c.key === key));
+  const spread = a && b ? spreadDefinition(a, b, metadata.spread?.multiplier === 100) : undefined;
+  return selectDataset({ ...data, metadata: { ...metadata, units, spread } }, data.rows);
+}
+
+export function dashboardSpread(rows: readonly MacroRow[], definition: SpreadDefinition, metadata?: MetricMetadata) {
+  const { left, right, multiplier } = definition;
+  const result = computeDerivedSpread(rows.map(r => r.values[left]), rows.map(r => r.values[right]), multiplier);
+  const context = metadata && withSample({ ...metadata, spread: definition }, rows);
+  return { ...result, metadata: context };
+}
+
+export function spreadReproductionCode(data: MacroDataset): string {
+  const { rows, metadata } = selectDataset(data, data.rows);
+  if (!metadata?.spread) throw new Error("请先选择两个指标。");
+  const { left, right } = metadata.spread;
+  const pairs = rows.map(r => [r.date, r.values[left], r.values[right]]);
+  const encoded = JSON.stringify(JSON.stringify({ metadata: normalizeMetadata(metadata), pairs }));
+  return `import json
+import math
+source = json.loads(${encoded})
+metadata = source["metadata"]
+formula = metadata["spread"]
+
+def spread(a, b):
+    if a is None or b is None:
+        return None
+    value = (float(a) - float(b)) * formula["multiplier"]
+    return value if math.isfinite(value) else None
+
+values = [(date, spread(a, b)) for date, a, b in source["pairs"]]
+latest = next((value for _, value in reversed(values) if value is not None), None)
+print(json.dumps(dict(metadata=metadata, values=values, latest=latest), ensure_ascii=False, allow_nan=False))`;
 }

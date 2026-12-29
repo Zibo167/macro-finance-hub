@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { ChartNoAxesCombined, Landmark, Workflow } from "lucide-react";
+import { ArticleCurveReproduce } from "@/components/ui/ArticleCurveReproduce";
 import type { Article } from "@/types/content";
 
 function FormulaBlock({ title, number, note, children }: {
@@ -69,7 +70,7 @@ function MetricTable({ caption, columns, rows }: {
   );
 }
 
-const components = { FormulaBlock, MacroCallout, MetricTable };
+const components = { FormulaBlock, MacroCallout, MetricTable, ArticleCurveReproduce };
 
 export function MdxRenderer({ article }: { article: Article }) {
   const { Content } = article;

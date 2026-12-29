@@ -1,7 +1,10 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import Link from "next/link";
 import { ArrowRight, BookOpen, Clock3 } from "lucide-react";
 import { SearchTrigger } from "@/components/search/GlobalSearchDialog";
 import { getArticles } from "@/lib/content";
+import { loadMacroDataset, macroDatasets } from "@/lib/quant/datasets";
 import { disciplineIds, disciplines } from "@/types/content";
 import { Benchmarks } from "@/components/ui/Benchmarks";
 import { DisciplineIcon } from "@/components/ui/DisciplineIcon";
@@ -16,7 +19,12 @@ const roadmap = [
 ];
 
 export default async function HomePage() {
-  const articles = await getArticles();
+  const rates = macroDatasets.find(meta => meta.id === "us_cn_rates_fx_monthly");
+  if (!rates) throw new Error("宏观基准缺少中美利率与汇率样本");
+  const [articles, sample] = await Promise.all([
+    getArticles(),
+    loadMacroDataset(rates, path => readFile(join(process.cwd(), "public", path), "utf8")),
+  ]);
   return (
     <div className="wrap home">
       <section className="masthead">
@@ -34,7 +42,7 @@ export default async function HomePage() {
         <Engraving />
       </section>
 
-      <Benchmarks articles={articles} />
+      <Benchmarks articles={articles} sample={sample} />
 
       <section className="subjects">
         <div className="section-heading">

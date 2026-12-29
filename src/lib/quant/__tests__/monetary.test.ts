@@ -237,9 +237,9 @@ describe("央行政策模拟", () => {
   });
 
   it.each([
-    [0.015, 0.02, 130.729622519, "陡峭化"],
+    [0.015, 0.02, 130.729622519, "较陡峭"],
     [0.0275, 0.02, 70.244717275, "正常"],
-    [0.039, 0.02, 14.598604450, "平坦化"],
+    [0.039, 0.02, 14.598604450, "较平坦"],
     [0.065, 0.03, -59.849220995, "倒挂"],
   ] as const)("利率 %s 和通胀预期 %s 的 10Y−2Y 利差与形态", (policyRate, inflationExpectation, bps, shape) => {
     const result = simulateCentralBankPolicy({ ...base, policyRate, inflationExpectation });

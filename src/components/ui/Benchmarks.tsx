@@ -1,11 +1,15 @@
 import Link from "next/link";
-import { Info } from "lucide-react";
+import { ArrowRight, Info } from "lucide-react";
 import type { Article } from "@/types/content";
 import {
   buildNelsonSiegelCurve, calculateMoneyMultiplier, calculateTaylorRule,
-  multiplierBenchmark, nelsonSiegelBenchmark, taylorBenchmark,
+  multiplierBenchmark, nelsonSiegelBenchmark, simulateCentralBankPolicy, steadyPolicy, taylorBenchmark,
 } from "@/lib/quant/monetary";
+import { articleCurveHref, articleCurvePreset, curveCsv, curveReproductionCode } from "@/lib/quant/curvePresets";
+import type { MacroDataset } from "@/lib/quant/csv";
+import { dashboardSpread } from "@/lib/quant/datasets";
 import { calculateCoveredInterestParity, cipBenchmark } from "@/lib/quant/international";
+import { MetadataDrawer, ScopeTag } from "./MetadataDrawer";
 
 function ModelLine({ values, label }: { values: number[]; label: string }) {
   const low = Math.min(...values);
@@ -32,8 +36,9 @@ function sectionLink(article: Article, text: string) {
 }
 
 const pct = (v: number) => `${Number((v * 100).toFixed(2))}%`;
+const bps = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1)} bp`;
 
-export function Benchmarks({ articles }: { articles: Article[] }) {
+export function Benchmarks({ articles, sample }: { articles: Article[]; sample: MacroDataset }) {
   const money = articles.find(a => a.discipline === "monetary" && a.chapter === 3);
   const fx = articles.find(a => a.discipline === "international" && a.chapter === 2);
   if (!money || !fx) throw new Error("宏观基准缺少利率或汇率专题");
@@ -41,7 +46,15 @@ export function Benchmarks({ articles }: { articles: Article[] }) {
   const { multiplier } = calculateMoneyMultiplier(multiplierBenchmark);
   const { forwardRate } = calculateCoveredInterestParity(cipBenchmark);
   const steps = Array.from({ length: 25 }, (_, i) => i / 24);
-  const { spread10Y2Y, points } = buildNelsonSiegelCurve(steps.map(t => 10 * t), nelsonSiegelBenchmark);
+  const { points } = buildNelsonSiegelCurve(steps.map(t => 10 * t), nelsonSiegelBenchmark);
+  const baseline = simulateCentralBankPolicy(steadyPolicy);
+  const spread = sample.metadata?.spread;
+  if (spread?.left !== "us_10y" || spread.right !== "us_2y" || spread.unit !== "bp") {
+    throw new Error("请核对看板美债 10Y−2Y 利差口径");
+  }
+  const { latest } = dashboardSpread(sample.rows, spread);
+  const dashboard = latest !== null && spread.sample
+    ? `教学模拟 · 美债 · ${spread.sample.end} ${bps(latest)}` : "看板美债暂无成对有效值";
 
   const items = [
     {
@@ -53,13 +66,19 @@ export function Benchmarks({ articles }: { articles: Article[] }) {
         ...taylorBenchmark,
         inflationRate: taylorBenchmark.targetInflation + t * (taylorBenchmark.inflationRate - taylorBenchmark.targetInflation),
       }).targetRate),
+      scope: "文章算例 · 静态规则",
+      reproduceHref: null as string | null,
     },
     {
-      name: "10Y−2Y 期限利差", value: (spread10Y2Y > 0 ? "+" : "") + (10_000 * spread10Y2Y).toFixed(2), unit: "bp",
+      name: "10Y−2Y 期限利差",
+      value: (articleCurvePreset.spreadBps > 0 ? "+" : "") + articleCurvePreset.spreadBps.toFixed(2),
+      unit: "bp",
       notes: ["Nelson-Siegel", `λ = ${nelsonSiegelBenchmark.lambda.toFixed(2)}`],
       href: sectionLink(money, "六个期限"),
       label: "零至十年的 Nelson-Siegel 即期收益率曲线",
       values: points.map(point => point.yield),
+      scope: articleCurvePreset.metadata.label,
+      reproduceHref: articleCurveHref,
     },
     {
       name: "扩展货币乘数", value: multiplier.toFixed(4), unit: "倍",
@@ -69,6 +88,8 @@ export function Benchmarks({ articles }: { articles: Article[] }) {
       values: steps.map(t => calculateMoneyMultiplier({
         ...multiplierBenchmark, currencyRatio: t * multiplierBenchmark.currencyRatio,
       }).multiplier),
+      scope: "文章算例 · 广义乘数",
+      reproduceHref: null as string | null,
     },
     {
       name: "USD/CNY 1Y 理论远期", value: forwardRate.toFixed(4), unit: "",
@@ -78,6 +99,8 @@ export function Benchmarks({ articles }: { articles: Article[] }) {
       values: steps.map(t => t === 0 ? cipBenchmark.spotRate : calculateCoveredInterestParity({
         ...cipBenchmark, tenorYears: t * cipBenchmark.tenorYears,
       }).forwardRate),
+      scope: "文章算例 · 抛补平价",
+      reproduceHref: null as string | null,
     },
   ];
 
@@ -86,21 +109,39 @@ export function Benchmarks({ articles }: { articles: Article[] }) {
       <div className="section-heading">
         <h2>宏观基准</h2><span>Benchmarks</span>
         <p className="meta inline-flex items-center gap-1.5">
-          <Info size={14} strokeWidth={1.65} /> 模型测算，非市场行情
+          <Info size={14} strokeWidth={1.65} /> 文章固定模型测算，非市场行情
         </p>
       </div>
       <div className="benchmark-grid">
-        {items.map(({ name, value, unit, notes, href, values, label }) => (
-          <Link key={name} href={href} className="benchmark tabular-nums">
-            <h3>{name}</h3>
-            <div className="flex items-center justify-between gap-1.5">
-              <strong>{value}<small>{unit}</small></strong>
-              <ModelLine values={values} label={label} />
+        {items.map(({ name, value, unit, notes, href, values, label, scope, reproduceHref }) => (
+          <article key={name} className="benchmark tabular-nums">
+            <Link href={href} className="benchmark-main">
+              <h3>{name}</h3>
+              <div className="flex items-center justify-between gap-1.5">
+                <strong>{value}<small>{unit}</small></strong>
+                <ModelLine values={values} label={label} />
+              </div>
+              <p>{notes.map(note => <span key={note}>{note}</span>)}</p>
+            </Link>
+            <div className="benchmark-scope">
+              <ScopeTag label={scope} kind="article" />
+              {reproduceHref && (
+                <Link href={reproduceHref} className="benchmark-reproduce">
+                  复现本文曲线 <ArrowRight size={13} strokeWidth={1.65} />
+                </Link>
+              )}
             </div>
-            <p>{notes.map(note => <span key={note}>{note}</span>)}</p>
-          </Link>
+          </article>
         ))}
       </div>
+      <MetadataDrawer
+        metadata={articleCurvePreset.metadata}
+        summary={`10Y−2Y 期限利差口径与参数（${baseline.metadata.label} ${bps(baseline.spreadBps)}，${dashboard}）`}
+        code={curveReproductionCode(articleCurvePreset)}
+        csv={curveCsv(articleCurvePreset)}
+        csvFilename="article_table1_nelson_siegel.csv"
+        compact
+      />
     </section>
   );
 }

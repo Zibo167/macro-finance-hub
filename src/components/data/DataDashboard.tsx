@@ -3,9 +3,11 @@
 import { useMemo, useRef, useState } from "react";
 import { ArrowRight, CalendarDays, Download, FileDown, FileUp, RotateCcw, TriangleAlert } from "lucide-react";
 import {
-  filterRowsByDateRange, parseMacroCsv, recentStartDate, serializeDatasetToCsv, type MacroDataset,
+  filterRowsByDateRange, parseMacroCsv, recentStartDate, selectDataset, serializeDatasetToCsv, type MacroDataset,
 } from "@/lib/quant/csv";
-import { describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import { annotateDataset, describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import type { SpreadDefinition } from "@/lib/quant/metadata";
+import { TimeAuditBanner } from "@/components/ui/TimeAuditBanner";
 import { Analysis } from "./Analysis";
 
 type Source = { meta: DatasetMeta; data: MacroDataset };
@@ -29,15 +31,20 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
   const source = upload ?? { meta: macroDatasets[builtin], data: datasets[builtin] };
   const { meta, data } = source;
   const [range, setRange] = useState({ start: "", end: "", years: 0 });
+  const [spread, setSpread] = useState<SpreadDefinition>();
   const start = range.start || data.rows[0].date;
   const end = range.end || data.rows[data.rows.length - 1].date;
   const startIndex = data.rows.findIndex(row => row.date === start);
   const endIndex = data.rows.findIndex(row => row.date === end);
-  const rows = useMemo(() => filterRowsByDateRange(data, start, end), [data, start, end]);
+  const visible = useMemo(() => {
+    const metadata = data.metadata && spread ? { ...data.metadata, spread } : data.metadata;
+    return selectDataset({ ...data, metadata }, filterRowsByDateRange(data, start, end));
+  }, [data, start, end, spread]);
 
   function choose(index: number) {
     request.current++;
     setBuiltin(index);
+    if (upload || index !== builtin) setSpread(undefined);
     setUpload(null);
     setError("");
     setRange({ start: "", end: "", years: 0 });
@@ -53,7 +60,9 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
     try {
       const parsed = parseMacroCsv(await file.text());
       if (ticket !== request.current) return;
-      setUpload({ meta: describeUpload(file.name, parsed), data: parsed, version: ticket });
+      const meta = describeUpload(file.name, parsed);
+      setUpload({ meta, data: annotateDataset(parsed, meta), version: ticket });
+      setSpread(undefined);
       setRange({ start: "", end: "", years: 0 });
       setError("");
     } catch (caught) {
@@ -100,7 +109,7 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
             <FileUp size={17} strokeWidth={1.65} />导入 CSV<span>或拖放至此</span>
           </button>
           <button type="button" className="button-primary"
-            onClick={() => downloadCsv(`${meta.name}_${start}_${end}.csv`, { ...data, rows })}>
+            onClick={() => downloadCsv(`${meta.name}_${start}_${end}.csv`, visible)}>
             <Download size={16} strokeWidth={1.65} />导出 CSV
           </button>
         </div>
@@ -133,6 +142,14 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
         {Boolean(data.ignoredColumns?.length) && <p>已略过非数值列　{data.ignoredColumns?.join("、")}</p>}
         <p>已在本地解析　{data.columns.join("、")}</p>
       </div>}
+      {(upload || visible.audit.wasUnsorted || visible.audit.before.gapCount > 0 || visible.audit.alignmentLoss > 0) && (
+        <TimeAuditBanner
+          audit={visible.audit}
+          columns={visible.columns}
+          columnLabels={Object.fromEntries(meta.columns.map(c => [c.key, c.label]))}
+          scopeLabel="当前筛选区间（全部数值列对齐）"
+        />
+      )}
       <div className="data-range">
         <div className="data-dates">
           <CalendarDays size={16} strokeWidth={1.65} />
@@ -157,7 +174,7 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
         <button type="button" className="data-link ml-auto" title="带入当前区间的全部数值列" onClick={() => {
           try {
             sessionStorage.setItem("macro.workbench.csv", JSON.stringify({
-              name: meta.name, id: meta.id, csv: serializeDatasetToCsv({ ...data, rows }),
+              name: meta.name, id: meta.id, csv: serializeDatasetToCsv(visible),
             }));
             window.location.assign("/workbench/?from=data");
           } catch {
@@ -167,7 +184,8 @@ export function DataDashboard({ datasets }: { datasets: MacroDataset[] }) {
           送入计量工作台 <ArrowRight size={15} strokeWidth={1.65} />
         </button>
       </div>
-      <Analysis key={upload ? `upload-${upload.version}` : builtin} meta={meta} rows={rows} />
+      <Analysis key={upload ? `upload-${upload.version}` : builtin} meta={meta} rows={visible.rows}
+        metadata={visible.metadata} dataset={visible} onSpreadChange={setSpread} />
     </div>
   );
 }

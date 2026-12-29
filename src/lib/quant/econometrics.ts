@@ -1,4 +1,22 @@
 /** Deterministic references for the corresponding Pyodide estimators. */
+import type { CriticalValues, IntegrationOrder, TestResult } from "../pyodide/types";
+
+// TypeScript reference for the Worker. The UI consumes its returned verdicts directly.
+export function decideAdf(statistic: number, criticalValues: CriticalValues, pValue: number) {
+  if (![statistic, pValue, ...Object.values(criticalValues)].every(Number.isFinite) || pValue < 0 || pValue > 1) {
+    throw new RangeError("无效的 ADF 统计量、临界值或近似 p 值。");
+  }
+  const reject5pct = statistic < criticalValues["5%"];
+  const stars: TestResult["stars"] = statistic < criticalValues["1%"] ? "***"
+    : reject5pct ? "**" : statistic < criticalValues["10%"] ? "*" : "";
+  return { statistic, criticalValues, pValue, reject5pct, isStationary5pct: reject5pct, stars,
+    disagreement: reject5pct !== (pValue < 0.05) };
+}
+
+export function integrationOrder(level: { reject5pct: boolean }, diff: { reject5pct: boolean }): IntegrationOrder {
+  return level.reject5pct ? "I(0)" : diff.reject5pct ? "I(1)" : "undetermined";
+}
+
 type Series = readonly number[];
 
 function checkSeries(values: Series) {

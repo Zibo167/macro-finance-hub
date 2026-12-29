@@ -2,10 +2,15 @@ import { useMemo, useState } from "react";
 import { ArrowDownRight, ArrowLeftRight, Check, ChevronDown, CircleCheck, TriangleAlert } from "lucide-react";
 import { EChartsClient } from "@/components/charts/EChartsClient";
 import { seriesColor, seriesOptions, spreadOptions } from "@/components/charts/macroOptions";
+import { MetadataDrawer, ScopeTag } from "@/components/ui/MetadataDrawer";
 import {
-  computeCorrelationMatrix, computeDerivedSpread, computeSeriesStats, type MacroRow,
+  computeCorrelationMatrix, computeSeriesStats, type MacroDataset, type MacroRow,
 } from "@/lib/quant/csv";
-import type { DatasetMeta, MacroColumn } from "@/lib/quant/datasets";
+import {
+  dashboardSpread, spreadDefinition, spreadReproductionCode, type DatasetMeta, type MacroColumn,
+} from "@/lib/quant/datasets";
+import { compareCurveSlope } from "@/lib/quant/monetary";
+import type { MetricMetadata, SpreadDefinition } from "@/lib/quant/metadata";
 import { Correlation, DataTables } from "./DataTables";
 import { numberText, ratioText } from "./format";
 
@@ -31,12 +36,13 @@ function Indicator({ label, column, columns, onSelect }: SelectProps) {
 
 type Inputs = { meta: DatasetMeta; rows: MacroRow[] };
 
-function Comparison({ meta, rows, selected, onChange }: Inputs & {
+function Comparison({ meta, rows, selected, onChange, watermark }: Inputs & {
   selected: MacroColumn[];
   onChange: (columns: MacroColumn[]) => void;
+  watermark: string;
 }) {
   const [normalized, setNormalized] = useState(false);
-  const option = useMemo(() => seriesOptions(selected, rows, normalized), [selected, rows, normalized]);
+  const option = useMemo(() => seriesOptions(selected, rows, normalized, watermark), [selected, rows, normalized, watermark]);
   const missingBase = selected.filter(c => !rows.some(row => {
     const value = row.values[c.key];
     return value !== null && (!normalized || value !== 0);
@@ -83,7 +89,11 @@ function Comparison({ meta, rows, selected, onChange }: Inputs & {
   );
 }
 
-export function Analysis({ meta, rows }: Inputs) {
+export function Analysis({ meta, rows, metadata, dataset, onSpreadChange }: Inputs & {
+  metadata?: MetricMetadata;
+  dataset?: MacroDataset;
+  onSpreadChange?: (spread: SpreadDefinition) => void;
+}) {
   const { columns } = meta;
   function lookup(key: string) {
     const column = columns.find(c => c.key === key);
@@ -94,7 +104,7 @@ export function Analysis({ meta, rows }: Inputs) {
   const [benchmark, setBenchmark] = useState<MacroColumn | null>(selected[1] ?? null);
   const [pair, setPair] = useState<[MacroColumn, MacroColumn] | null>(() =>
     meta.defaultSpread && [lookup(meta.defaultSpread[0]), lookup(meta.defaultSpread[1])]);
-  const [convert, setConvert] = useState(false);
+  const [convert, setConvert] = useState(metadata?.spread?.multiplier === 100);
   const primary = selected[0];
   const [a, b] = pair ?? [primary, null];
   const stats = useMemo(() => columns.map(c =>
@@ -104,24 +114,67 @@ export function Analysis({ meta, rows }: Inputs) {
   const missing = stats.reduce((sum, stat) => sum + stat.missingCount, 0);
   const r = benchmark ? matrix[columns.indexOf(primary)][columns.indexOf(benchmark)] : null;
   const bothPercent = a.unit === "%" && b?.unit === "%";
-  const inBps = bothPercent || convert;
-  const unit = inBps ? "bp" : (a.unit && a.unit === b?.unit ? a.unit : "原值");
-  const spread = useMemo(() => computeDerivedSpread(
-    rows.map(row => row.values[a.key]), rows.map(row => b ? row.values[b.key] : null), inBps ? 100 : 1,
-  ), [a, b, rows, inBps]);
-  const spreadOption = useMemo(() => spreadOptions(rows.map(row => row.date), spread.values, unit),
-    [rows, spread, unit]);
+  const definition = useMemo(() => b && spreadDefinition(a, b, convert), [a, b, convert]);
+  const inBps = definition?.multiplier === 100;
+  const unit = definition?.unit ?? "原值";
+  const spread = useMemo(() => definition ? dashboardSpread(rows, definition, metadata) :
+    { values: [], latest: null, negativeRatio: null, mean: null, min: null, max: null, metadata },
+  [definition, rows, metadata]);
+  const effectiveMetadata = spread.metadata ?? metadata;
+  const firstValidIndex = spread.values.findIndex(v => v !== null);
+  const lastValidIndex = spread.values.findLastIndex(v => v !== null);
+  const spreadEnd = effectiveMetadata?.spread?.sample?.end ?? rows[lastValidIndex]?.date ?? "无成对有效值";
+  const spreadKind: MetricMetadata["kind"] = effectiveMetadata?.kind ?? (meta.frequency === "custom" ? "upload" : "simulation");
+  const isTreasurySlope = a.key === "us_10y" && b?.key === "us_2y" && inBps;
+  const sourceLabel = spreadKind === "upload" ? `本地 CSV · ${meta.name}`
+    : spreadKind === "history" ? `历史观测 · ${effectiveMetadata?.label ?? meta.name}`
+    : effectiveMetadata?.label ?? `教学模拟 · ${meta.name}`;
+  const spreadScopeLabel = (isTreasurySlope && spreadKind === "simulation" ? "教学模拟 · 美债" : sourceLabel)
+    + " · " + spreadEnd;
+  const chartWatermark = spreadKind === "history"
+    ? `历史观测 · ${effectiveMetadata?.source ?? meta.name}`
+    : spreadKind === "upload"
+      ? `本地上传 CSV · ${meta.name}（未核实历史出处）`
+      : `${sourceLabel}（非历史行情）`;
+
+  const spreadOption = useMemo(() => spreadOptions(rows.map(row => row.date), spread.values, unit, chartWatermark),
+    [rows, spread, unit, chartWatermark]);
   const spreadDigits = unit === "bp" ? 1 : Math.max(a.digits, b?.digits ?? 0);
-  const invertLabel = a.isRate && b?.isRate ? "倒挂占比" : "负值占比";
+  const reversedTreasuries = a.key === "us_2y" && b?.key === "us_10y";
+  const invertLabel = a.isRate && b?.isRate && !reversedTreasuries ? "倒挂占比" : "负值占比";
+
+  // The inverse pair and cross-country spreads do not measure the long-minus-short curve slope.
+  const rangeSlopeDelta = isTreasurySlope && firstValidIndex >= 0 && lastValidIndex > firstValidIndex
+    && Number.isFinite(spread.values[lastValidIndex]! - spread.values[firstValidIndex]!)
+    ? compareCurveSlope(spread.values[lastValidIndex]!, {
+      label: rows[firstValidIndex].date,
+      spreadBps: spread.values[firstValidIndex]!,
+    })
+    : null;
+  const changeBps = rangeSlopeDelta?.changeBps ?? 0;
+  const changeText = changeBps !== 0 && Math.abs(changeBps) < 0.05
+    ? (changeBps < 0 ? "−" : "+") + Number(Math.abs(changeBps).toPrecision(3))
+    : numberText(changeBps, 1, true);
+
+  const spreadCode = useMemo(() => {
+    if (!dataset || !effectiveMetadata?.spread) return undefined;
+    try {
+      return spreadReproductionCode({ ...dataset, metadata: effectiveMetadata });
+    } catch {
+      return undefined;
+    }
+  }, [dataset, effectiveMetadata]);
 
   function changeSeries(next: MacroColumn[]) {
     if (benchmark === next[0]) setBenchmark(primary);
     setSelected(next);
   }
 
-  function changePair(left: MacroColumn, right: MacroColumn) {
-    setPair(left === right && b ? [b, a] : [left, right]);
-    setConvert(false);
+  function changePair(left: MacroColumn, right: MacroColumn, scale = left === right && convert) {
+    const next: [MacroColumn, MacroColumn] = left === right && b ? [b, a] : [left, right];
+    setPair(next);
+    setConvert(scale);
+    onSpreadChange?.(spreadDefinition(next[0], next[1], scale));
   }
 
   return (
@@ -138,7 +191,14 @@ export function Analysis({ meta, rows }: Inputs) {
           <dd data-negative={spread.latest !== null && spread.latest < 0}>
             <strong>{numberText(spread.latest, spreadDigits, true)}</strong> {b && unit}
           </dd>
-          <dd>{b ? `${invertLabel}　${ratioText(spread.negativeRatio)}` : "需至少两个指标"}</dd>
+          <dd>
+            {b ? (
+              <span className="card-meta-stack">
+                <span>{invertLabel}　{ratioText(spread.negativeRatio)}</span>
+                <ScopeTag label={spreadScopeLabel} kind={spreadKind} />
+              </span>
+            ) : "需至少两个指标"}
+          </dd>
         </div>
         <div>
           <dt>相关系数 <i>r</i></dt>
@@ -153,15 +213,18 @@ export function Analysis({ meta, rows }: Inputs) {
           <dd><strong>{current.count}</strong> / {rows.length} 期</dd>
           <dd className={missing ? "data-warning" : "data-valid"}>
             {missing ? <><TriangleAlert size={15} strokeWidth={1.65} />全表缺失 {missing} 个单元格</> :
-              <><CircleCheck size={15} strokeWidth={1.65} />全部指标无缺失</>}
+              <><CircleCheck size={15} strokeWidth={1.65} />未发现空单元格</>}
           </dd>
         </div>
       </dl>
-      <Comparison meta={meta} rows={rows} selected={selected} onChange={changeSeries} />
+      <Comparison meta={meta} rows={rows} selected={selected} onChange={changeSeries} watermark={chartWatermark} />
       {b && (
         <section id="spread" className="data-panel">
           <div className="data-heading">
-            <h2>利差与倒挂区间</h2>
+            <div className="heading-with-tag">
+              <h2>利差与倒挂区间</h2>
+              <ScopeTag label={spreadScopeLabel} kind={spreadKind} />
+            </div>
             {meta.defaultSpread && meta.alternativeSpread && (
               <div className="data-presets" role="group" aria-label="常用利差">
                 {[meta.defaultSpread, meta.alternativeSpread].map(([x, y]) => (
@@ -176,7 +239,7 @@ export function Analysis({ meta, rows }: Inputs) {
               <Indicator label="指标 A" column={a} columns={columns} onSelect={item => changePair(item, b)} />
               <span>−</span>
               <Indicator label="指标 B" column={b} columns={columns} onSelect={item => changePair(a, item)} />
-              <button type="button" aria-label="交换指标 A 和 B" title="交换指标" onClick={() => setPair([b, a])}>
+              <button type="button" aria-label="交换指标 A 和 B" title="交换指标" onClick={() => changePair(b, a, convert)}>
                 <ArrowLeftRight size={16} strokeWidth={1.65} />
               </button>
             </div>
@@ -186,6 +249,11 @@ export function Analysis({ meta, rows }: Inputs) {
             <span>最低 <b>{numberText(spread.min, spreadDigits)} {unit}</b></span>
             <span>最高 <b>{numberText(spread.max, spreadDigits)} {unit}</b></span>
             <span>{invertLabel} <b>{ratioText(spread.negativeRatio)}</b></span>
+            {rangeSlopeDelta && (
+              <span>
+                {spreadEnd} 较 {rangeSlopeDelta.baseline.label} <b>{changeText} bp（{rangeSlopeDelta.direction}）</b>
+              </span>
+            )}
           </div>
           <div className="spread-plot">
             <EChartsClient label={`${a.label}减${b.label}，蓝色为正，红色为负`} option={spreadOption} />
@@ -195,9 +263,15 @@ export function Analysis({ meta, rows }: Inputs) {
               inBps ? "两列按百分数相减，差值乘以 100 换算为 bp。占比只计两列均有效的期数。" :
               "按原值逐期相减。不同单位的差值仅供对照，占比只计两列均有效的期数。"}
             {meta.frequency === "custom" && !bothPercent && (
-              <label><input type="checkbox" checked={convert} onChange={event => setConvert(event.target.checked)} /> 两列均为百分数，换算为 bp</label>
+              <label><input type="checkbox" checked={convert} onChange={event => changePair(a, b, event.target.checked)} /> 两列均为百分数，换算为 bp</label>
             )}
           </div>
+          <MetadataDrawer
+            metadata={effectiveMetadata}
+            summary="展开口径参数、生成假设与 Python 复现脚本"
+            code={spreadCode}
+            compact
+          />
         </section>
       )}
       <Correlation columns={columns} matrix={matrix} primary={primary} />

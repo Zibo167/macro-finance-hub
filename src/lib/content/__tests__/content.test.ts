@@ -257,6 +257,18 @@ describe("首页知识导航", () => {
     home = renderToStaticMarkup(await HomePage());
   });
 
+  it("首页与利率文章表 1 指向同一固定曲线，首页对照保留政策和看板口径", () => {
+    const article = pages.get("/knowledge/monetary/interest-rates-and-yield-curve/")!;
+    for (const markup of [home, article]) {
+      expect(markup).toMatch(/href="\/sandbox\/?\?preset=article-table-1"/);
+      expect(markup).toContain("复现本文曲线");
+      expect(markup).toContain("文章模型 · 零息即期 · 固定参数");
+      expect(markup).toContain("+54.03");
+    }
+    expect(home).toContain("政策情景 · 零息即期 · 基准稳健 +70.2 bp");
+    expect(home).toContain("教学模拟 · 美债 · 2025-12 +70.0 bp");
+  });
+
   it("两个学科各推荐一篇文章并按章节列出全部链接，四轮路线均已上线", () => {
     const cards = [...home.matchAll(/<section class="subject-card (\w+)">([\s\S]*?)<\/section>/g)];
     expect(cards.map(([, name]) => name)).toEqual(disciplineIds);

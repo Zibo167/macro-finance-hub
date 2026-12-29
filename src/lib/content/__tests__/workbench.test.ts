@@ -199,15 +199,21 @@ function diagnostic(values: number[], stationary: boolean): AdfTest {
   return {
     statistic: stationary ? -4.8 : -1.3, pValue: stationary ? 0.001 : 0.61, criticalValues,
     usedLag: 1, nObs: values.length - 2, isStationary5pct: stationary, values,
+    stars: stationary ? "***" : "", reject5pct: stationary, disagreement: false, explanation: null,
     acf: Array.from({ length: 12 }, (_, i) => rho ** (i + 1)),
-    pacf: [rho, ...Array(11).fill(0)], bound: 1.96 / Math.sqrt(values.length),
+    pacf: [rho, ...Array<number>(11).fill(0)], bound: 1.96 / Math.sqrt(values.length),
   };
 }
+
+const evidence = {
+  regression: "c", autolag: "fixed", lag: 1, sampleSize: dates.length, warning: null,
+  integrationOrder: "I(1)", orderLabel: "I(1)", level: diagnostic(observed, false), diff: diagnostic(changes, true),
+} as const;
 
 describe.each([260, 960])("计量图表 · %i px", width => {
   it("原序列和差分用各自的日期、相关系数与 95% 界限", () => {
     const result: AdfResult = {
-      task: "adf", dates, integrationOrder: "I(1)", level: diagnostic(observed, false), diff: diagnostic(changes, true),
+      task: "adf", dates, ...evidence, comparisons: [evidence], selectionNote: "依据残差诊断选择设定。",
     };
     for (const form of ["level", "diff"] as const) {
       const test = result[form];
@@ -228,7 +234,7 @@ describe.each([260, 960])("计量图表 · %i px", width => {
 
   it("ARIMA 跨零预测带仅覆盖未来期，拟合曲线允许初始缺测", () => {
     const result: ArimaResult = {
-      task: "arima", ...fit, dates, parameters: [], rmse: 0.3, mae: 0.2,
+      task: "arima", ...fit, dates, parameters: [], rmse: 0.3, mae: 0.2, d: 1, adfEvidence: null,
       ljungBox: { lag: 7, statistic: 4.5, pValue: 0.61 },
       observed, fitted: [null, ...observed.slice(0, -1)], forecast: [0.2, 0, -0.2],
       lower: [-0.1, -0.5, -0.9], upper: [0.5, 0.5, 0.5],
@@ -260,9 +266,18 @@ describe.each([260, 960])("计量图表 · %i px", width => {
     const bounds = (sign: number) => paths.map(matrix => matrix.map(row => row.map(v => v + sign * 1.96 * 0.1)));
     const result: CointVarResult = {
       task: "coint_var", dates, columns: ["us_10y", "cn_10y"], mode: "diff", lag: 1, stable: true,
+      cointegrationPrerequisiteMet: true, cointegrationWarning: null,
+      integrationEvidence: { us_10y: evidence, cn_10y: evidence },
+      varTransform: {
+        requested: "auto", mode: "diff", strategy: "continuous", shockOrder: ["us_10y", "cn_10y"],
+        interval: { start: dates[0], end: dates[35], count: 36 },
+        inputInterval: { start: dates[1], end: dates[35], count: 35 },
+        interpretation: "不能直接推断因果关系。", warning: null,
+      },
       pearson: [[1, -0.23], [-0.23, 1]], spearman: [[1, -0.48], [-0.48, 1]],
       coint: {
-        statistic: -3.8, pValue: 0.016, criticalValues, intercept: 1, slope: -0.4, rSquared: 0.0529,
+        statistic: -3.8, pValue: 0.016, criticalValues, stars: "**", reject5pct: true,
+        intercept: 1, slope: -0.4, rSquared: 0.0529,
         residuals: observed.map((v, i) => v - i / 30),
       },
       irf: {

@@ -1,3 +1,6 @@
+import type { MetricMetadata } from "../quant/metadata";
+import type { GapStrategy, PreparedTimeSeries, TimeInterval } from "../quant/timeIndex";
+
 export type Task = "adf" | "arima" | "garch" | "coint_var";
 export type Regression = "c" | "ct" | "n";
 export type Autolag = "AIC" | "BIC" | "fixed";
@@ -9,13 +12,17 @@ export type ModelData = {
   dates: string[];
   columns: string[];
   values: (number | null)[][];
+  metadata?: MetricMetadata;
+  sourceWasUnsorted?: boolean;
+  gapStrategy?: GapStrategy;
 };
 
+export type AdfSettings = { regression: Regression; autolag: Autolag; lag: number };
 export type Settings = {
-  adf: { regression: Regression; autolag: Autolag; lag: number };
-  arima: { p: 0 | 1 | 2 | 3; d: 0 | 1 | 2; q: 0 | 1 | 2; h: number };
+  adf: AdfSettings;
+  arima: { p: 0 | 1 | 2 | 3; d: 0 | 1 | 2 | "auto"; q: 0 | 1 | 2; h: number; adfSettings?: AdfSettings };
   garch: { transform: Transform; periodsPerYear: number };
-  coint_var: { y: string; x: string; lag: "auto" | Lag; mode: VarMode };
+  coint_var: { y: string; x: string; lag: "auto" | Lag; mode: VarMode; adfSettings?: AdfSettings };
 };
 
 export type ModelRequest = {
@@ -28,22 +35,41 @@ export type TestResult = {
   statistic: number;
   pValue: number;
   criticalValues: CriticalValues;
+  stars: "" | "*" | "**" | "***";
+  reject5pct: boolean;
 };
-export type AdfTest = TestResult & {
+export type AdfRow = TestResult & {
   usedLag: number;
   nObs: number;
   isStationary5pct: boolean;
+  disagreement: boolean;
+  explanation: string | null;
+};
+export type AdfTest = AdfRow & {
   values: number[];
   acf: number[];
   pacf: number[];
   bound: number;
 };
-export type AdfResult = {
+export type IntegrationOrder = "I(0)" | "I(1)" | "undetermined";
+export type AdfEvidence = {
+  regression: Regression;
+  autolag: Autolag;
+  lag: number | null;
+  sampleSize: number;
+  level: AdfRow;
+  diff: AdfRow;
+  integrationOrder: IntegrationOrder;
+  orderLabel: string;
+  warning: string | null;
+};
+export type AdfResult = AdfEvidence & {
   task: "adf";
   dates: string[];
   level: AdfTest;
   diff: AdfTest;
-  integrationOrder: "I(0)" | "I(1)" | "I(2+)";
+  comparisons: AdfEvidence[];
+  selectionNote: string;
 };
 
 export type Parameter = {
@@ -61,6 +87,8 @@ type Fit = {
 };
 export type ArimaResult = Fit & {
   task: "arima";
+  d: 0 | 1 | 2;
+  adfEvidence: AdfEvidence | null;
   parameters: (Parameter & { z: number | null })[];
   rmse: number;
   mae: number;
@@ -89,7 +117,10 @@ export type CointVarResult = {
   columns: string[];
   pearson: number[][];
   spearman: number[][];
-  coint: TestResult & {
+  integrationEvidence: Record<string, AdfEvidence>;
+  cointegrationPrerequisiteMet: boolean;
+  cointegrationWarning: string | null;
+  coint: (TestResult | { statistic: null }) & {
     intercept: number;
     slope: number;
     rSquared: number;
@@ -97,11 +128,29 @@ export type CointVarResult = {
   };
   lag: Lag;
   mode: Exclude<VarMode, "auto">;
+  varTransform: {
+    requested: VarMode;
+    mode: Exclude<VarMode, "auto">;
+    strategy: "continuous" | "longest-contiguous";
+    interval: TimeInterval;
+    inputInterval: TimeInterval;
+    shockOrder: string[];
+    interpretation: string;
+    warning: string | null;
+  };
   stable: boolean;
   // [horizon 0..12][response][impulse] in columns order.
   irf: { orth_irfs: number[][][]; stderr: number[][][]; lower: number[][][]; upper: number[][][] };
 };
-export type ModelResult = AdfResult | ArimaResult | GarchResult | CointVarResult;
+export type ModelSample = Omit<PreparedTimeSeries, "rows">;
+export type ModelResult = {
+  sourceMetadata: MetricMetadata | null;
+  metadata: MetricMetadata | null;
+  sample: ModelSample;
+} & (
+  | { task: Task; kind: "segmented-diff" }
+  | ({ kind: "model" } & (AdfResult | ArimaResult | GarchResult | CointVarResult))
+);
 
 export type EngineStatus = {
   type: "status";

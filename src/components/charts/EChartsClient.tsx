@@ -6,13 +6,13 @@ import type { EChartsOption } from "echarts";
 import { BarChart, HeatmapChart, LineChart, ScatterChart } from "echarts/charts";
 import {
   DataZoomSliderComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent,
-  TooltipComponent, VisualMapComponent,
+  TitleComponent, TooltipComponent, VisualMapComponent,
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 
 use([
   BarChart, LineChart, ScatterChart, HeatmapChart, GridComponent, LegendComponent, MarkAreaComponent,
-  MarkLineComponent, TooltipComponent, DataZoomSliderComponent, VisualMapComponent, CanvasRenderer,
+  MarkLineComponent, TitleComponent, TooltipComponent, DataZoomSliderComponent, VisualMapComponent, CanvasRenderer,
 ]);
 
 // Canvas cannot resolve CSS custom properties used as series colors.

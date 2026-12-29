@@ -5,7 +5,8 @@ import { Cpu, Database, FileUp, RotateCcw, Zap } from "lucide-react";
 import { PyodideClient } from "@/lib/pyodide/client";
 import type { EngineStatus, ModelRequest } from "@/lib/pyodide/types";
 import { parseMacroCsv, type MacroDataset } from "@/lib/quant/csv";
-import { describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import { annotateDataset, describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import { frequencyLabels } from "@/components/ui/TimeAuditBanner";
 import { ModelPanel } from "./ModelPanel";
 
 export type Source = { data: MacroDataset; meta: DatasetMeta; key: string };
@@ -16,8 +17,10 @@ function readTransfer(): Source | null {
   const { name, csv, id } = JSON.parse(raw);
   if (typeof name !== "string" || typeof csv !== "string") throw new Error();
   const data = parseMacroCsv(csv);
-  const builtin = macroDatasets.find(m => m.id === id && m.columns.every((c, i) => c.key === data.columns[i]));
-  return { data, meta: builtin ?? describeUpload(name, data), key: "dashboard" };
+  const builtin = macroDatasets.find(m => m.id === id && m.columns.length === data.columns.length &&
+    m.columns.every((c, i) => c.key === data.columns[i]));
+  const meta = builtin ?? describeUpload(name, data);
+  return { data: data.metadata ? data : annotateDataset(data, meta), meta, key: "dashboard" };
 }
 
 export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
@@ -54,7 +57,9 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
     return list;
   }, [datasets, dashboard, upload]);
   const source = sources.find(s => s.key === sourceKey)!;
-  const { rows, columns } = source.data;
+  const { rows, columns, metadata, audit } = source.data;
+  const origin = metadata?.kind === "simulation" ? "教学模拟"
+    : metadata?.kind === "history" ? "历史观测" : metadata?.label ?? "本地 CSV";
   const loading = status?.stage === "loading-runtime" || status?.stage === "loading-packages";
 
   function choose(key: string) {
@@ -74,7 +79,8 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
       const data = parseMacroCsv(await file.text());
       if (current !== ticket.current) return;
       const key = "local-" + current;
-      setUpload({ key, data, meta: describeUpload(file.name, data) });
+      const meta = describeUpload(file.name, data);
+      setUpload({ key, data: annotateDataset(data, meta), meta });
       choose(key);
     } catch (caught) {
       if (current === ticket.current) setError(caught instanceof Error ? caught.message : "无法读取 CSV。");
@@ -153,9 +159,10 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
           <FileUp size={16} strokeWidth={1.65} />导入 CSV <span>或拖放至此</span>
         </button>
         <p role="status">
-          <span>{source.meta.frequency === "custom" ? "本地 CSV" :
-            source.meta.frequency === "monthly" ? "教学模拟 · 月度" : "教学模拟 · 季度"}</span>
+          <span>{origin}{audit.frequency && ` · ${frequencyLabels[audit.frequency]}`}</span>
           {rows[0].date} 至 {rows.at(-1)!.date}　{rows.length} 期 × {columns.length} 项
+          {source.data.audit.wasUnsorted && <em className="wb-source-flag"> · 已按日期重排</em>}
+          {source.data.audit.before.gapCount > 0 && <em className="wb-source-flag wb-source-warn"> · 原表缺 {source.data.audit.before.gapCount} 期</em>}
         </p>
         <div className="source-description meta">{source.meta.description}</div>
       </div>
