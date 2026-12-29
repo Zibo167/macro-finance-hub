@@ -1,0 +1,185 @@
+---
+title: "蒙代尔-弗莱明模型与“不可能三角”：开放宏观均衡与政策溢出"
+subtitle: "同一笔财政支出，为什么有时推高本币，有时却引发贬值？"
+discipline: international
+chapter: 3
+summary: "联立开放经济 IS-LM-BP 方程，分别求解浮动与固定汇率下的收入、利率和外汇干预。以六组制度实验检验财政挤出、货币政策有效性及海外加息的溢出方向。"
+tags: ["蒙代尔-弗莱明", "不可能三角", "三元悖论", "资本流动", "固定汇率", "政策溢出", "Mundell–Fleming"]
+formulas: ["IS-LM-BP", "开放经济乘数", "财政乘数", "货币乘数", "利差边界"]
+readingMinutes: 14
+---
+
+政府增加一单位采购，国内产出上升，进口随之增加。与此同时，交易性货币需求提高，利率上行，境外资金流入。进口商要买外汇，投资者要卖外汇。哪一股力量更大，决定本币最初面临升值还是贬值压力。
+
+蒙代尔-弗莱明模型把这两个方向相反的反应放在同一个框架中。比较政策前后，先要明确央行承诺守住的是**货币余额**还是**汇率平价**。不管选哪一种，另一项都必须参与调整。
+
+## 将三个市场放在同一张图上
+
+考虑价格水平 $P$ 短期不变的小型开放经济。$Y$ 表示实际产出，$r$ 和 $r^\ast$ 为本国与海外利率，均以小数表示。$e$ 为一单位外币的本币价格，**上升表示本币贬值**。暂时忽略预期汇率变动、违约风险与风险溢价，央行没有持续冲销干预。
+
+### 从自主支出到归一化 IS
+
+设收入每多一单位，国内私人支出增加 $c$，进口增加 $m$。原始支出式中，$a$ 包括基准政府购买和自主净出口，$\Delta G$ 为新增财政购买，$b_0$ 是支出对利率的敏感度，$\eta$ 为汇率对总需求的净作用。把收入反馈移到左侧。
+
+<FormulaBlock title="开放经济支出乘数" number="(3.1)" note="财政冲击只放大一次。归一化后再联立货币与外汇市场，才能得到最终政策乘数。">
+
+$$
+\begin{aligned}
+Y&=a+\Delta G+(c-m)Y-b_0r+\eta e,\\
+\mu&=\frac{1}{1-c+m},\qquad A_0=\mu(a+\Delta G),\\
+b&=\mu b_0,\quad \nu=\mu\eta,\qquad
+Y=A_0-br+\nu e.
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+为便于复核[实战操演](/sandbox/)中的数值，这里将归一化 IS 的汇率系数与国际收支方程的净出口系数都校准为 $\nu$。这是一项参数限制。例如，贬值改善净出口，同时抬高进口设备成本、抑制投资，原始总需求对汇率的净反应 $\eta$ 就可以小于净出口反应 $\nu$。若只有净出口随汇率变动，应像[上一章](/knowledge/international/exchange-rate-parity-and-trilemma/)那样保留归一化前的系数，不能直接沿用下表。
+
+### 货币需求与外部平衡
+
+记实际货币余额为 $L=M/P$。净出口 $NX=NX_0-mY+\nu e$，净资本流入为 $\kappa(r-r^\ast)$。资本流动系数 $\kappa$ 越大，同样利差诱发的流入越多。BP 衡量私人外汇供需平衡，取终点时不再需要新增官方干预。
+
+<FormulaBlock title="IS、LM 与 BP 的联合均衡" number="(3.2)" note="取 b、ν、k、h 均为正，0 &lt; m &lt; 1。完全资本流动单独采用水平 BP 线。">
+
+$$
+\begin{aligned}
+IS:\quad Y&=A_0-br+\nu e,\\
+LM:\quad L&=kY-hr,\\
+BP:\quad 0&=NX_0-mY+\nu e+\kappa(r-r^\ast).
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+在横轴为 $Y$、纵轴为 $r$ 的平面上，给定汇率后，IS 的斜率是 $-1/b$，LM 为 $k/h$，有限正资本流动性下 BP 为 $m/\kappa$。若资本完全不流动，BP 退化为竖线。若资本完全流动，任何非零利差都会触发调整，BP 变为 $r=r^\ast$ 的水平线。
+
+## 浮动汇率下，汇率怎样改变财政效果
+
+央行给定 $L=(\bar M+\Delta M)/P$。从 BP 解出 $\nu e=mY-NX_0-\kappa(r-r^\ast)$，代入 IS 后得到 $(1-m)Y+(b+\kappa)r=A_0-NX_0+\kappa r^\ast$。再用 LM 消去利率。
+
+<FormulaBlock title="外生货币余额下的解析解" number="(3.3)" note="分母为正，先求产出与利率，再由商品市场反推均衡汇率。">
+
+$$
+\begin{aligned}
+D&=h(1-m)+k(b+\kappa),\\
+Y&=\frac{h(A_0-NX_0+\kappa r^\ast)+(b+\kappa)L}{D},\\
+r&=\frac{kY-L}{h},\qquad e=\frac{Y-A_0+br}{\nu}.
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+### 区分支出冲击和货币冲击
+
+分别改变政府购买、名义货币供给和海外利率，每次保持其余外生变量不动。由于 $A_0$ 已经包含开放经济乘数，财政导数需乘 $\mu$。
+
+<FormulaBlock title="浮动汇率下的三项产出敏感度" number="(3.4)" note="海外利率上调 100 bp 时，第三项须再乘 0.01 才得到产出变化量。">
+
+$$
+\begin{aligned}
+\frac{\partial Y}{\partial G}&=\frac{\mu h}{D},\qquad
+\frac{\partial Y}{\partial M}=\frac{b+\kappa}{PD},\\
+\frac{\partial Y}{\partial r^\ast}&=\frac{h\kappa}{D},\\
+\frac{\partial e}{\partial G}
+ &=\frac{m-\kappa k/h}{\nu}\frac{\partial Y}{\partial G}.
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+最后一行回答了开头的问题。财政扩张时，沿 LM 有 $dr=(k/h)dY$。若 $\kappa<mh/k$，增加的进口需求大于利差吸引的资本流入，本币贬值。若 $\kappa>mh/k$，资金流入占优，本币升值并挤出部分需求。
+
+<MacroCallout variant="mechanism" title="完全资本流动下的财政挤出">
+
+直接令 $r=r^\ast$，LM 决定 $Y=(L+hr^\ast)/k$。若货币余额和海外利率不变，新增政府购买只能由升值吸收，$\Delta e=-\mu\Delta G/\nu$。反之，增发货币会把产出推高 $\Delta M/(Pk)$。这个极限无需用一个极大的资本流动系数近似。
+
+</MacroCallout>
+
+## 固定汇率下，干预如何改变货币存量
+
+央行守住 $e=\bar e$。记 $H=A_0+\nu\bar e$，由 IS 得 $r=(H-Y)/b$。代回 BP，两式已经能确定产出和利率。LM 此时回答的是，为守住平价，央行必须让货币存量变为多少。
+
+<FormulaBlock title="平价承诺下的均衡与干预量" number="(3.5)" note="干预量以本币货币供给的变化计。正值表示央行买入外汇并投放本币。">
+
+$$
+\begin{aligned}
+Y&=\frac{\kappa H+b(NX_0+\nu\bar e-\kappa r^\ast)}
+         {\kappa+bm},\\
+r&=\frac{H-Y}{b},\qquad M=P(kY-hr),\\
+\Delta M_{\mathrm{FX}}&=M_1-(M_0+\Delta M).
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+若只增加国内信贷，IS 和 BP 的交点不变。最初的货币扩张会使本币承受贬值压力，央行卖出外汇、收回本币，最终 $\Delta M_{\mathrm{FX}}=-\Delta M$。联立结果描述干预完成后的状态，不给出过程中储备流失的速度。
+
+<FormulaBlock title="固定汇率下的政策乘数" number="(3.6)" note="货币导数针对央行最初计划的国内投放，最终货币存量由 LM 内生决定。">
+
+$$
+\begin{aligned}
+\frac{\partial Y}{\partial G}&=\frac{\mu\kappa}{\kappa+bm},
+&\frac{\partial Y}{\partial(\Delta M)}&=0,\\
+\frac{\partial Y}{\partial r^\ast}&=-\frac{b\kappa}{\kappa+bm},
+&\lim_{\kappa\to\infty}\frac{\partial Y}{\partial G}&=\mu.
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+完全资本流动时，$Y=H-br^\ast$。财政扩张提高收入，货币需求随之扩大。利率受到世界利率约束，央行必须额外投放 $Pk\mu\Delta G$ 的货币，才能让更高的产出与同一利率并存。
+
+## 六组对照实验
+
+基线取 $P=1$、$A_0=48$、$\mu=1.5$、$b=600$、$\nu=10$、$k=0.8$、$h=1000$、$m=0.3$、$NX_0=-40$。海外利率为 3%，基线 $Y=100$、$r=3\%$、$e=7$、$M=50$。把这四个数代入式（3.2），三个市场同时出清。
+
+以下三列为**分别进行**的冲击实验。前两列分别将财政购买和计划货币投放增加一单位，第三列将海外利率从 3% 提至 4%。表中均为产出相对基线的变化量，数值保留六位小数。
+
+<MetricTable
+  caption="表 3.1　汇率制度与资本流动性对产出变化的影响"
+  columns={["汇率制度", "资本流动 κ", "ΔG = 1", "ΔM = 1", "Δr* = 100 bp"]}
+  rows={[
+    ["浮动", "低 · 100", "+1.190476", "+0.555556", "+0.793651"],
+    ["浮动", "中 · 600", "+0.903614", "+0.722892", "+3.614458"],
+    ["浮动", "完全", "0.000000", "+1.250000", "+12.500000"],
+    ["固定", "低 · 100", "+0.535714", "0.000000", "−2.142857"],
+    ["固定", "中 · 600", "+1.153846", "0.000000", "−4.615385"],
+    ["固定", "完全", "+1.500000", "0.000000", "−6.000000"]
+  ]}
+/>
+
+### 反向检查汇率与政策溢出
+
+上述校准的资本流动临界值为 $mh/k=375$。浮动汇率下，财政扩张一单位，低流动组的汇率由 7 升至 7.026190，中流动组降至 6.983735。看产出，两组都在扩张。看汇率，两组方向相反。
+
+<MacroCallout variant="policy" title="海外紧缩为何在浮动组推高产出">
+
+模型假设货币余额不变。海外加息诱发本币贬值，带动净出口，国内利率上升又减少持币需求。若企业同时背负大额未对冲美元债，贬值会侵蚀净值，银行也可能缩减授信。这两条收缩渠道未进入式（3.2），表中正号不能直接用于预测实际经济。
+
+</MacroCallout>
+
+## 不可能三角的量化边界
+
+假设净出口常数项不变，对两次 BP 均衡作差。若政策制定者要求产出变化不超过 $\varepsilon_Y$，汇率波动不超过 $\varepsilon_e$，可以为本国与海外利率变动的差距给出一个必要上界。
+
+<FormulaBlock title="给定稳定目标时可容许的利差变化" number="(3.7)" note="仅适用于正的有限资本流动系数。此界来自 BP，实际可行集合还受 IS 与 LM 限制。">
+
+$$
+\begin{aligned}
+\kappa(\Delta r-\Delta r^\ast)&=m\Delta Y-\nu\Delta e,\\
+|\Delta r-\Delta r^\ast|
+&\le \frac{m\varepsilon_Y+\nu\varepsilon_e}{\kappa}.
+\end{aligned}
+$$
+
+</FormulaBlock>
+
+以中流动组为例，若允许产出增减 1、汇率围绕 7 上下波动 1%，则 $\varepsilon_e=0.07$，利差变化至多为 $(0.3+0.7)/600$，约 **16.67 bp**。若严格固定平价，上界收窄至 **5 bp**。当资本完全流动、平价可信且无风险溢价时，独立调整利率的空间消失。
+
+现实中，汇率弹性、资本流动管理和储备干预可以改变短期调整路径。判断政策自主程度时，还要区分央行能否设置隔夜利率，与国内信用条件能否隔绝[全球金融周期](/knowledge/international/global-liquidity-and-usd-cycle/)的影响。
+
+## 参考文献
+
+- Frenkel 与 Razin（1987），[蒙代尔-弗莱明模型的统一表述](https://www.nber.org/papers/w2321)，比较不同汇率制度和资本流动条件下的政策结果。
+- Klein 与 Shambaugh（2013），[三元悖论与货币政策自主性的来源](https://www.nber.org/papers/w19461)，研究有限汇率弹性和资本管制的作用。

@@ -2,15 +2,15 @@ import Link from "next/link";
 import { ArrowRight, BookOpen, Clock3 } from "lucide-react";
 import { SearchTrigger } from "@/components/search/GlobalSearchDialog";
 import { getArticles } from "@/lib/content";
-import { disciplines } from "@/types/content";
+import { disciplineIds, disciplines } from "@/types/content";
 import { Benchmarks } from "@/components/ui/Benchmarks";
 import { DisciplineIcon } from "@/components/ui/DisciplineIcon";
 import { Engraving } from "@/components/ui/Engraving";
 import { ArticleTitle } from "@/components/ui/ArticleTitle";
 
 const roadmap = [
-  ["研究知识库", "双学科专题、公式推导与全文检索"],
-  ["实战操演", "政策模拟、抛补套利与情景测验"],
+  ["研究知识库", "双学科专题、公式推导与全文检索", "/knowledge/"],
+  ["实战操演", "政策模拟、抛补套利与情景测验", "/sandbox/"],
   ["数据看板", "宏观序列对比与利差分析"],
   ["计量工作台", "时间序列建模与实证检验"],
 ];
@@ -42,9 +42,10 @@ export default async function HomePage() {
           <Link href="/knowledge/">浏览知识库 <ArrowRight size={15} strokeWidth={1.65} /></Link>
         </div>
         <div className="subject-grid">
-          {articles.map(article => {
-            const id = article.discipline;
+          {disciplineIds.map(id => {
             const subject = disciplines[id];
+            const chapters = articles.filter(a => a.discipline === id).sort((a, b) => a.chapter - b.chapter);
+            const article = chapters.find(a => a.chapter === (id === "monetary" ? 3 : 2)) ?? chapters[0];
             return (
               <section className={`subject-card ${id}`} key={id}>
                 <div className="subject-heading flex items-center gap-3.5">
@@ -53,7 +54,7 @@ export default async function HomePage() {
                     <h3 className="editorial">{subject.name}</h3>
                     <p>{id === "monetary" ? "Money & Banking" : "International Finance"}</p>
                   </div>
-                  <span className="meta ml-auto">{subject.topics.length} 个专题</span>
+                  <span className="meta ml-auto">{chapters.length} 个专题</span>
                 </div>
                 <Link className="featured" href={article.href}>
                   <span className="flex items-center gap-2">
@@ -66,10 +67,10 @@ export default async function HomePage() {
                   <ArrowRight className="feature-arrow" size={20} strokeWidth={1.65} />
                 </Link>
                 <ol>
-                  {subject.topics.map((topic, i) => (
-                    <li key={topic} data-published={article.chapter === i + 1}>
-                      <span>0{i + 1}</span>
-                      {article.chapter === i + 1 ? <Link href={article.href}>{topic}</Link> : topic}
+                  {chapters.map(({ chapter, href }) => (
+                    <li key={href} data-published="true">
+                      <span>0{chapter}</span>
+                      <Link href={href}>{subject.topics[chapter - 1]}</Link>
                     </li>
                   ))}
                 </ol>
@@ -81,13 +82,24 @@ export default async function HomePage() {
       <section className="roadmap">
         <div className="section-heading"><h2>平台演进</h2><span>Roadmap</span></div>
         <ol>
-          {roadmap.map(([title, description], i) => (
+          {roadmap.map(([title, description, href], i) => (
             <li key={title}>
-              <div className="flex items-center gap-2">
-                <span>R{i + 1}</span><strong>{title}</strong>
-                <small>{i === 0 ? "已上线" : "规划中"}</small>
-              </div>
-              <p>{description}</p>
+              {href ? (
+                <Link href={href} className="block">
+                  <div className="flex items-center gap-2">
+                    <span>R{i + 1}</span><strong>{title}</strong><small>已上线</small>
+                    <ArrowRight size={15} strokeWidth={1.65} className="ml-auto" />
+                  </div>
+                  <p>{description}</p>
+                </Link>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2">
+                    <span>R{i + 1}</span><strong>{title}</strong><small>规划中</small>
+                  </div>
+                  <p>{description}</p>
+                </>
+              )}
             </li>
           ))}
         </ol>

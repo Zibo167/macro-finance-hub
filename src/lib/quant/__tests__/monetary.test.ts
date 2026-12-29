@@ -5,9 +5,11 @@ import {
   calculateMoneyMultiplier,
   calculateTaylorRule,
   multiplierBenchmark,
+  naturalCubicSplineYield,
   nelsonSiegelBenchmark,
   nelsonSiegelForward,
   nelsonSiegelYield,
+  simulateCentralBankPolicy,
   taylorBenchmark,
 } from "@/lib/quant/monetary";
 
@@ -156,5 +158,112 @@ describe("Nelson-Siegel 期限结构", () => {
       ]),
       ["10Y−2Y", `${(spread10Y2Y * 10_000).toFixed(6)} bp`, "—"],
     ]);
+  });
+});
+
+describe("自然三次样条", () => {
+  const knots = [
+    { tau: 0.25, yield: -0.002 }, { tau: 1, yield: 0.01 },
+    { tau: 3, yield: 0.012 }, { tau: 10, yield: 0.027 },
+  ];
+
+  it("每个节点均精确返回原报价", () => {
+    for (const point of knots) {
+      expect(naturalCubicSplineYield(point.tau, knots)).toBe(point.yield);
+    }
+  });
+
+  it("两节点退化为线性插值，多节点精确还原一次多项式", () => {
+    const line = (t: number) => 0.006 * t - 0.004;
+    for (const grid of [[0, 10], [0, 0.25, 2, 8, 10]]) {
+      const quotes = grid.map((tau) => ({ tau, yield: line(tau) }));
+      for (const tau of [0.1, 1.75, 5.5, 9.9]) {
+        expect(naturalCubicSplineYield(tau, quotes)).toBeCloseTo(line(tau), 12);
+      }
+    }
+  });
+
+  it("不等距网格还原二阶连续且两端二阶导数为零的分段三次多项式", () => {
+    // 非线性全局三次多项式无法同时满足两个自然边界条件。
+    const cubic = (x: number) => 0.03 - 0.002 * x + 0.001 * (
+      x ** 3 - 2 * Math.max(0, x - 1) ** 3 + 2 * Math.max(0, x - 3) ** 3
+    );
+    const quotes = [0, 1, 3, 4].map((tau) => ({ tau, yield: cubic(tau) }));
+    for (let t = 0; t <= 4; t += 0.125) {
+      expect(naturalCubicSplineYield(t, quotes)).toBeCloseTo(cubic(t), 12);
+    }
+  });
+
+  it("拒绝外推、非法节点、重复期限和未排序输入，命中首节点也校验全表", () => {
+    for (const target of [-1, 0, 10.1, NaN, Infinity]) {
+      expect(() => naturalCubicSplineYield(target, knots)).toThrow(RangeError);
+    }
+    for (const invalid of [
+      [], [knots[0]], [...knots, knots[3]], [knots[0], knots[2], knots[1]],
+      [{ tau: -1, yield: 0.01 }, ...knots], [...knots, { tau: NaN, yield: 0.02 }],
+      [...knots, { tau: 20, yield: Infinity }],
+    ]) {
+      expect(() => naturalCubicSplineYield(0.25, invalid)).toThrow(RangeError);
+    }
+  });
+});
+
+describe("央行政策模拟", () => {
+  const base = {
+    ...multiplierBenchmark, monetaryBase: 340, policyRate: 0.0275,
+    inflationExpectation: 0.02, outputGap: 0,
+  };
+
+  it("按统一口径复核货币余额、泰勒缺口和期限结构三因子", () => {
+    const result = simulateCentralBankPolicy(base);
+    expect(result.multiplier).toBeCloseTo(60 / 17, 12);
+    expect(result.moneySupply).toBeCloseTo(1200, 9);
+    expect(result.taylorTargetRate).toBeCloseTo(0.035, 12);
+    expect(result.policyDeviationBps).toBeCloseTo(-75, 9);
+    const { beta0, beta1, beta2 } = result.params;
+    expect(beta0).toBeCloseTo(0.043, 12);
+    expect(beta0 + beta1).toBeCloseTo(base.policyRate, 12);
+    expect(beta2).toBeCloseTo(-0.0045, 12);
+    expect(result.curve.map(({ tau }) => tau)).toEqual(Array.from({ length: 120 }, (_, i) => (i + 1) / 4));
+    for (const [index, spot, forward] of [
+      [0, 0.028243221786258, 0.028966013795937],
+      [7, 0.032406842225678, 0.036251543749938],
+      [39, 0.039431313953130, 0.042843430234351],
+      [119, 0.041800000329332, 0.042999994771138],
+    ]) {
+      expect(result.curve[index].yield).toBeCloseTo(spot, 12);
+      expect(result.curve[index].forward).toBeCloseTo(forward, 12);
+    }
+  });
+
+  it.each([
+    [0.015, 0.02, 130.729622519, "陡峭化"],
+    [0.0275, 0.02, 70.244717275, "正常"],
+    [0.039, 0.02, 14.598604450, "平坦化"],
+    [0.065, 0.03, -59.849220995, "倒挂"],
+  ] as const)("利率 %s 和通胀预期 %s 的 10Y−2Y 利差与形态", (policyRate, inflationExpectation, bps, shape) => {
+    const result = simulateCentralBankPolicy({ ...base, policyRate, inflationExpectation });
+    expect(result.spread10Y2Y).toBeCloseTo(bps / 10_000, 12);
+    expect(result.spreadBps).toBeCloseTo(bps, 8);
+    expect(result.curveShape).toBe(shape);
+  });
+
+  it("单独降准 50 bp 只增加货币供给，产出缺口和期限溢价各自改变对应的利率", () => {
+    const cut = simulateCentralBankPolicy({ ...base, demandReserveRatio: 0.095 });
+    expect(cut.moneySupply).toBeCloseTo(340 * 1.2 / 0.335, 9);
+    expect(cut.curve).toEqual(simulateCentralBankPolicy(base).curve);
+    const slump = simulateCentralBankPolicy({
+      ...base, outputGap: -0.03, neutralRealRate: 0.01, termPremium: 0.012, targetInflation: 0.025,
+    });
+    expect(slump.taylorTargetRate).toBeCloseTo(0.0125, 12);
+    expect(slump.params.beta0).toBeCloseTo(0.042, 12);
+    expect(slump.params.beta2).toBeCloseTo(0.009, 12);
+  });
+
+  it.each([
+    { monetaryBase: -1 }, { outputGap: NaN }, { policyRate: Infinity },
+    { inflationExpectation: NaN }, { termPremium: Infinity }, { lambda: 0 },
+  ])("拒绝非法模拟参数 %o", (changes) => {
+    expect(() => simulateCentralBankPolicy({ ...base, ...changes })).toThrow(RangeError);
   });
 });

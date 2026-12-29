@@ -178,3 +178,99 @@ export function buildNelsonSiegelCurve(
   const spread10Y2Y = nelsonSiegelYield(10, params) - nelsonSiegelYield(2, params);
   return { points, spread10Y2Y: finite("spread10Y2Y", spread10Y2Y) };
 }
+
+/** Natural spline on an increasing maturity grid. Extrapolation is intentionally undefined. */
+export function naturalCubicSplineYield(
+  targetMaturity: number,
+  knots: readonly { tau: number; yield: number }[],
+): number {
+  nonNegative("targetMaturity", targetMaturity);
+  const n = knots.length;
+  if (n < 2) throw new RangeError("样条插值至少需要两个期限节点");
+  for (let i = 0; i < n; i++) {
+    nonNegative("tau", knots[i].tau);
+    finite("yield", knots[i].yield);
+    if (i > 0 && knots[i].tau <= knots[i - 1].tau) {
+      throw new RangeError("样条节点期限必须严格递增");
+    }
+  }
+  const right = knots.findIndex(({ tau }) => tau >= targetMaturity);
+  if (right < 0 || targetMaturity < knots[0].tau) {
+    throw new RangeError("目标期限超出样条节点范围");
+  }
+  if (knots[right].tau === targetMaturity) return knots[right].yield;
+
+  // Solve the tridiagonal system for knot second derivatives in O(n).
+  // The first and last entries stay zero, imposing the natural boundaries.
+  const upper = new Float64Array(n);
+  const second = new Float64Array(n);
+  for (let i = 1; i < n - 1; i++) {
+    const leftGap = knots[i].tau - knots[i - 1].tau;
+    const rightGap = knots[i + 1].tau - knots[i].tau;
+    const leftSlope = (knots[i].yield - knots[i - 1].yield) / leftGap;
+    const rightSlope = (knots[i + 1].yield - knots[i].yield) / rightGap;
+    const pivot = 2 * (leftGap + rightGap) - leftGap * upper[i - 1];
+    upper[i] = rightGap / pivot;
+    second[i] = (6 * (rightSlope - leftSlope) - leftGap * second[i - 1]) / pivot;
+  }
+  for (let i = n - 2; i > 0; i--) second[i] -= upper[i] * second[i + 1];
+
+  const left = right - 1;
+  const width = knots[right].tau - knots[left].tau;
+  const a = (knots[right].tau - targetMaturity) / width;
+  const b = (targetMaturity - knots[left].tau) / width;
+  const linear = a * knots[left].yield + b * knots[right].yield;
+  const curvature = (1 + a) * second[left] + (1 + b) * second[right];
+  return finite("样条收益率", linear - a * b * curvature * width * width / 6);
+}
+
+export interface CentralBankPolicyInput extends MoneyMultiplierInput {
+  monetaryBase: number;
+  policyRate: number;
+  inflationExpectation: number;
+  outputGap: number;
+  neutralRealRate?: number;
+  targetInflation?: number;
+  termPremium?: number;
+  lambda?: number;
+}
+
+export interface CentralBankPolicyResult {
+  multiplier: number;
+  moneySupply: number;
+  taylorTargetRate: number;
+  /** Actual policy rate less the rule-implied rate, in basis points. */
+  policyDeviationBps: number;
+  params: NelsonSiegelParams;
+  curve: NelsonSiegelPoint[];
+  spread10Y2Y: number;
+  spreadBps: number;
+  curveShape: "陡峭化" | "正常" | "平坦化" | "倒挂";
+}
+
+const quarterlyMaturities = Array.from({ length: 120 }, (_, index) => (index + 1) / 4);
+
+export function simulateCentralBankPolicy(input: CentralBankPolicyInput): CentralBankPolicyResult {
+  const {
+    policyRate, inflationExpectation, outputGap, neutralRealRate = 0.015,
+    targetInflation = 0.02, termPremium = 0.008, lambda = 1.8,
+  } = input;
+  const { multiplier, moneySupply } = calculateMoneyMultiplier(input);
+  if (moneySupply === undefined) throw new RangeError("政策模拟需要基础货币 monetaryBase");
+  const { targetRate } = calculateTaylorRule({
+    neutralRealRate, inflationRate: inflationExpectation, targetInflation, outputGap,
+  });
+  const deviation = finite("policyRate", policyRate) - targetRate;
+  const beta0 = neutralRealRate + inflationExpectation + finite("termPremium", termPremium);
+  // Teaching calibration: tightening relative to Taylor raises intermediate yields.
+  const params = { beta0, beta1: policyRate - beta0, beta2: 0.6 * deviation, lambda };
+  const { points, spread10Y2Y } = buildNelsonSiegelCurve(quarterlyMaturities, params);
+  const spreadBps = finite("spreadBps", spread10Y2Y * 10_000);
+  return {
+    multiplier, moneySupply, taylorTargetRate: targetRate,
+    policyDeviationBps: finite("policyDeviationBps", deviation * 10_000),
+    params, curve: points, spread10Y2Y, spreadBps,
+    curveShape: spreadBps < 0 ? "倒挂" : spreadBps < 25 ? "平坦化"
+      : spreadBps < 100 ? "正常" : "陡峭化",
+  };
+}

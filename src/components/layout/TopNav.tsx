@@ -26,8 +26,9 @@ function Navigation() {
     <nav className="site-links" aria-label="主导航">
       <Link href="/" aria-current={path === "/" ? "page" : undefined}>研究总览</Link>
       <Link href="/knowledge/" aria-current={path.startsWith("/knowledge") ? "page" : undefined}>知识库</Link>
-      {["实战操演", "数据看板", "计量工作台"].map((name, i) => (
-        <span key={name} aria-disabled="true">{name}<small>R{i + 2}</small></span>
+      <Link href="/sandbox/" aria-current={path.startsWith("/sandbox") ? "page" : undefined}>实战操演</Link>
+      {["数据看板", "计量工作台"].map((name, i) => (
+        <span key={name} aria-disabled="true">{name}<small>R{i + 3}</small></span>
       ))}
     </nav>
   );

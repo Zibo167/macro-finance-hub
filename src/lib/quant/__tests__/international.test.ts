@@ -5,6 +5,8 @@ import {
   calculatePurchasingPowerParity,
   cipBenchmark,
   evaluateCoveredArbitrage,
+  solveMundellFleming,
+  type MundellFlemingState,
 } from "@/lib/quant/international";
 
 describe("抛补利率平价", () => {
@@ -139,5 +141,89 @@ describe("购买力平价", () => {
     { domesticInflation: -1 }, { foreignInflation: -1 }, { domesticInflation: NaN },
   ])("拒绝零分母、负价格与无效通胀 %o", (input) => {
     expect(() => calculatePurchasingPowerParity({ ...prices, ...input })).toThrow(RangeError);
+  });
+});
+
+describe("蒙代尔–弗莱明均衡", () => {
+  const mixed = { fiscalShock: 4, monetaryShock: -2, foreignRateShock: 0.005 };
+  const cases = [
+    ["fixed", "low", 101.07142857143, 0.038214285714, 7, 42.64285714286],
+    ["fixed", "moderate", 102.30769230769, 0.036153846154, 7, 45.69230769231],
+    ["fixed", "perfect", 103, 0.035, 7, 47.4],
+    ["floating", "low", 104.04761904762, 0.035238095238, 7.11904761905, 48],
+    ["floating", "moderate", 103.97590361446, 0.035180722892, 7.10843373494, 48],
+    ["floating", "perfect", 103.75, 0.035, 7.075, 48],
+  ] as const;
+
+  function checkEquations(state: MundellFlemingState, kappa: number | null) {
+    const { A0, M, rStar, e, lines } = state;
+    const residuals = {
+      IS: (Y: number, r: number) => Y - A0 + 600 * r - 10 * e,
+      LM: (Y: number, r: number) => M - 0.8 * Y + 1000 * r,
+      BP: (Y: number, r: number) => kappa === null
+        ? r - rStar : -40 - 0.3 * Y + 10 * e + kappa * (r - rStar),
+    };
+    for (const name of ["IS", "LM", "BP"] as const) {
+      expect(Math.abs(residuals[name](state.Y, state.r))).toBeLessThan(1e-8);
+      const line = lines[name];
+      expect(line[0][0]).toBeLessThan(state.Y);
+      expect(line[line.length - 1][0]).toBeGreaterThan(state.Y);
+      for (const [Y, r] of line) expect(Math.abs(residuals[name](Y, r))).toBeLessThan(1e-8);
+    }
+  }
+
+  it.each(cases)("%s / %s 基线、复合冲击、三条直线和干预金额", (regime, capitalMobility, Y, r, e, M) => {
+    const { baseline, shocked, intervention, parameters } = solveMundellFleming({
+      regime, capitalMobility, ...mixed,
+    });
+    const kappa = { low: 100, moderate: 600, perfect: null }[capitalMobility];
+    expect(parameters.kappa).toBe(kappa);
+    expect(baseline).toMatchObject({ A0: 48, rStar: 0.03 });
+    expect(baseline.Y).toBeCloseTo(100, 10);
+    expect(baseline.r).toBeCloseTo(0.03, 10);
+    expect(baseline.e).toBeCloseTo(7, 10);
+    expect(baseline.M).toBeCloseTo(50, 10);
+    expect(shocked.A0).toBe(54);
+    expect(shocked.rStar).toBeCloseTo(0.035, 10);
+    expect(shocked.Y).toBeCloseTo(Y, 9);
+    expect(shocked.r).toBeCloseTo(r, 9);
+    expect(shocked.e).toBeCloseTo(e, 9);
+    expect(shocked.M).toBeCloseTo(M, 9);
+    expect(shocked.M - baseline.M).toBeCloseTo(mixed.monetaryShock + intervention, 10);
+    checkEquations(baseline, kappa);
+    checkEquations(shocked, kappa);
+  });
+
+  it.each(["low", "moderate", "perfect"] as const)("固定汇率下干预消除货币冲击，财政乘数为正 · %s", (capitalMobility) => {
+    const model = { regime: "fixed", capitalMobility } as const;
+    const money = solveMundellFleming({ ...model, monetaryShock: 5 });
+    expect(money.shocked).toEqual(money.baseline);
+    expect(money.intervention).toBe(-5);
+    const fiscal = solveMundellFleming({ ...model, fiscalShock: 4 });
+    const multiplier = { low: 15 / 28, moderate: 15 / 13, perfect: 1.5 }[capitalMobility];
+    expect(fiscal.shocked.Y - fiscal.baseline.Y).toBeCloseTo(4 * multiplier, 10);
+    expect(fiscal.shocked.e).toBe(7);
+    if (capitalMobility === "perfect") expect(fiscal.intervention).toBeCloseTo(4.8, 10);
+  });
+
+  it("浮动汇率与资本完全流动下，财政完全挤出、货币扩张提高产出并使本币贬值", () => {
+    const model = { regime: "floating", capitalMobility: "perfect" } as const;
+    const fiscal = solveMundellFleming({ ...model, fiscalShock: 4 });
+    expect(fiscal.shocked.Y).toBe(fiscal.baseline.Y);
+    expect(fiscal.shocked.e).toBeCloseTo(6.4, 10);
+    const money = solveMundellFleming({ ...model, monetaryShock: 4 });
+    expect(money.shocked.Y).toBeCloseTo(105, 10);
+    expect(money.shocked.e).toBeCloseTo(7.5, 10);
+    expect(money.shocked.r).toBe(money.baseline.r);
+    expect(money.intervention).toBe(0);
+  });
+
+  it.each([
+    { fiscalShock: NaN }, { monetaryShock: Infinity }, { foreignRateShock: -Infinity },
+    { monetaryShock: -50 }, { fiscalShock: 100 },
+  ])("拒绝非有限冲击与非正的均衡货币或汇率 %o", (shock) => {
+    expect(() => solveMundellFleming({
+      regime: "floating", capitalMobility: "perfect", ...shock,
+    })).toThrow(RangeError);
   });
 });

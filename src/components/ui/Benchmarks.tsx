@@ -34,7 +34,9 @@ function sectionLink(article: Article, text: string) {
 const pct = (v: number) => `${Number((v * 100).toFixed(2))}%`;
 
 export function Benchmarks({ articles }: { articles: Article[] }) {
-  const [money, fx] = articles;
+  const money = articles.find(a => a.discipline === "monetary" && a.chapter === 3);
+  const fx = articles.find(a => a.discipline === "international" && a.chapter === 2);
+  if (!money || !fx) throw new Error("宏观基准缺少利率或汇率专题");
   const { targetRate } = calculateTaylorRule(taylorBenchmark);
   const { multiplier } = calculateMoneyMultiplier(multiplierBenchmark);
   const { forwardRate } = calculateCoveredInterestParity(cipBenchmark);

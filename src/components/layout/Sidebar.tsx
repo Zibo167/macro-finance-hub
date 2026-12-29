@@ -15,8 +15,8 @@ export function Sidebar({ articles, current }: { articles: Article[]; current: A
         <section key={id}>
           <h2 className="flex items-center gap-2.5"><DisciplineIcon discipline={id} />{disciplines[id].name}</h2>
           {articles.filter(a => a.discipline === id).map(a => (
-            <Link key={a.href} href={a.href} aria-current={current.href === a.href ? "page" : undefined}>
-              <span>专题 0{a.chapter}</span>{a.title}
+            <Link key={a.href} href={a.href} title={a.title} aria-current={current.href === a.href ? "page" : undefined}>
+              <span>0{a.chapter}</span>{disciplines[id].topics[a.chapter - 1]}
             </Link>
           ))}
         </section>
