@@ -145,7 +145,7 @@ describe("首页知识导航", () => {
     home = renderToStaticMarkup(await HomePage());
   });
 
-  it("两个学科各推荐一篇文章并按章节列出全部链接，操演路线可用", () => {
+  it("两个学科各推荐一篇文章并按章节列出全部链接，操演与数据看板路线可用", () => {
     const cards = [...home.matchAll(/<section class="subject-card (\w+)">([\s\S]*?)<\/section>/g)];
     expect(cards.map(([, name]) => name)).toEqual(disciplineIds);
     for (const [, discipline, card] of cards) {
@@ -155,7 +155,8 @@ describe("首页知识导航", () => {
       expect(catalog).toContain(recommendation);
     }
     expect(home).toMatch(/href="\/sandbox\/?"/);
-    expect(home).not.toMatch(/href="\/(data|workbench)\/?"/);
+    expect(home).toMatch(/href="\/data\/?".*?R3<\/span><strong>数据看板<\/strong><small>已上线/);
+    expect(home).not.toMatch(/href="\/workbench\/?"/);
   });
 
   it("四张基准卡指向对应学科样板文中的真实标题锚点", () => {

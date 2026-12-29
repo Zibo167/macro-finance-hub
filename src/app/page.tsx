@@ -11,7 +11,7 @@ import { ArticleTitle } from "@/components/ui/ArticleTitle";
 const roadmap = [
   ["研究知识库", "双学科专题、公式推导与全文检索", "/knowledge/"],
   ["实战操演", "政策模拟、抛补套利与情景测验", "/sandbox/"],
-  ["数据看板", "宏观序列对比与利差分析"],
+  ["数据看板", "宏观序列对比与利差分析", "/data/"],
   ["计量工作台", "时间序列建模与实证检验"],
 ];
 

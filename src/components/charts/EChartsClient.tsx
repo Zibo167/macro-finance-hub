@@ -3,16 +3,22 @@
 import { useEffect, useRef } from "react";
 import { init, use, type ECharts } from "echarts/core";
 import type { EChartsOption } from "echarts";
-import { LineChart, ScatterChart } from "echarts/charts";
-import { GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent, TooltipComponent } from "echarts/components";
+import { HeatmapChart, LineChart, ScatterChart } from "echarts/charts";
+import {
+  DataZoomSliderComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent,
+  TooltipComponent, VisualMapComponent,
+} from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 
-use([LineChart, ScatterChart, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent, TooltipComponent, CanvasRenderer]);
+use([
+  LineChart, ScatterChart, HeatmapChart, GridComponent, LegendComponent, MarkAreaComponent,
+  MarkLineComponent, TooltipComponent, DataZoomSliderComponent, VisualMapComponent, CanvasRenderer,
+]);
 
 // Canvas cannot resolve CSS custom properties used as series colors.
 export const ink = {
   royal: "#1E3A8A", amber: "#D97706", green: "#047857", red: "#BE123C",
-  grid: "#E2E8F0", muted: "#64748B",
+  grid: "#E2E8F0", muted: "#64748B", text: "#0F172A", paper: "#FFFFFF", surface: "#F8FAFC",
 };
 
 const axis = {
