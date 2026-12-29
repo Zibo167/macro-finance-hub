@@ -6,7 +6,7 @@ import { TopNav } from "@/components/layout/TopNav";
 import { siteIcon } from "@/components/ui/BrandMark";
 import { Footer } from "@/components/layout/Footer";
 import { GlobalSearchDialog } from "@/components/search/GlobalSearchDialog";
-import { getSearchIndex } from "@/lib/content";
+import { getSearchCatalog } from "@/lib/content";
 
 export const metadata: Metadata = {
   icons: { icon: siteIcon },
@@ -18,12 +18,12 @@ export const metadata: Metadata = {
 };
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
-  const index = await getSearchIndex();
+  const catalog = await getSearchCatalog();
   return (
     <html lang="zh-CN">
       <body className="flex min-h-dvh flex-col">
         <a className="skip-link" href="#main">跳至正文</a>
-        <GlobalSearchDialog index={index}>
+        <GlobalSearchDialog catalog={catalog}>
           <TopNav />
           <main className="flex-1" id="main">{children}</main>
           <Footer />

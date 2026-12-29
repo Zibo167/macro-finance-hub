@@ -1,0 +1,13 @@
+{
+  "current": "hub-v2-20261229",
+  "previous": null,
+  "versions": [
+    {
+      "snapshotId": "hub-v2-20261229",
+      "validatedAt": "2026-12-29T08:55:03Z",
+      "contentHash": "2ce1689c18e632662de6caf6e60f7e84ec98777413663a72acce2f18a44c180a",
+      "manifestSha256": "6a1f6a1078f4e0ec792ce82cee033bfb0bdcd5afdefd7019a13f59024d28939f",
+      "qualitySha256": "fe816e4e76385f2f9691b1506f5a7fd65c0d1b7a5665295b845d78919797fdf6"
+    }
+  ]
+}

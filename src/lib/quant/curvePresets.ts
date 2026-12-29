@@ -1,9 +1,12 @@
 import { metadataComment } from "./metadata";
-import { calculateScenarioCurve, nelsonSiegelBenchmark, type CurveResult } from "./monetary";
+import {
+  calculateScenarioCurve, nelsonSiegelBenchmark, policyPresets, simulateCentralBankPolicy, steadyPolicy,
+  type CentralBankPolicyResult, type CurveResult,
+} from "./monetary";
 
 // Fixed coefficients from table 1. The policy sliders have no role in this calculation.
 export const articleCurvePreset = Object.freeze({
-  id: "article-table-1",
+  id: "article-table-1" as const,
   ...calculateScenarioCurve(nelsonSiegelBenchmark, {
     kind: "article",
     label: "文章模型 · 零息即期 · 固定参数",
@@ -11,13 +14,103 @@ export const articleCurvePreset = Object.freeze({
     assumptions: "教学模型。固定四个参数，直接计算连续复利零息曲线与瞬时远期利率，无历史观测日期。",
   }),
 });
-export const articleCurveHref = `/sandbox/?preset=${articleCurvePreset.id}`;
+// Slider range and grid are in display units. Pct keys carry percentages, Tn carries 万亿元.
+export const policyControls = [
+  ["demandReserveRatio", "存款准备金率", 1, 20, 0.5, "demandReserveRatioPct"],
+  ["policyRate", "央行政策利率", -1, 10, 0.05, "policyRatePct"],
+  ["inflationExpectation", "通胀预期", -2, 10, 0.1, "inflationExpectationPct"],
+  ["outputGap", "产出缺口", -6, 6, 0.1, "outputGapPct"],
+  ["currencyRatio", "现金漏损率", 0, 40, 0.5, "currencyRatioPct"],
+  ["excessReserveRatio", "超额准备金率", 0, 6, 0.1, "excessReserveRatioPct"],
+  ["monetaryBase", "基础货币", 10, 80, 1, "monetaryBaseTn"],
+] as const;
 
-/** Accept window.location.search or a read-only URLSearchParams. Ignore coefficient overrides. */
-export function parseCurvePreset(query: string | Pick<URLSearchParams, "getAll">) {
+export type CurvePresetId = typeof articleCurvePreset.id | (typeof policyPresets)[number][2];
+export type CurveSelection = { preset: CurvePresetId } | { preset: null; input: typeof steadyPolicy };
+export type CurveState = CurveSelection & {
+  input: typeof steadyPolicy;
+  activeCurve: CurveResult;
+  policyResult: CentralBankPolicyResult;
+  query: string;
+  status: "default" | "resolved" | "fallback";
+  guidance: string | null;
+};
+type CurveQuery = string | Pick<URLSearchParams, "getAll">;
+
+export function sliderScale(key: keyof typeof steadyPolicy) {
+  return key === "monetaryBase" ? 1 : 100;
+}
+
+const defaultPolicy = policyPresets.find(([, , id]) => id === "hike")!;
+
+function presetState(id: string, status: CurveState["status"] = "resolved"): CurveState {
+  const policy = policyPresets.find(([, , preset]) => preset === id);
+  const article = id === articleCurvePreset.id;
+  if (!policy && !article) status = "fallback";
+  const [, input, policyId] = policy ?? defaultPolicy;
+  const preset = article ? articleCurvePreset.id : policyId;
+  const policyResult = simulateCentralBankPolicy(input);
+  return {
+    preset, input, policyResult, activeCurve: article ? articleCurvePreset : policyResult,
+    query: `?preset=${preset}`, status,
+    guidance: status === "fallback"
+      ? `链接中的预设或参数无效，已恢复「${defaultPolicy[0]}」。请检查参数范围、单位和步长。` : null,
+  };
+}
+
+/** Construct a fresh allowlisted object before both simulation and URL encoding. */
+export function resolveCurveState(selection: CurveSelection): CurveState {
+  if (selection.preset !== null) return presetState(selection.preset);
+  const input = { ...steadyPolicy };
+  const params = new URLSearchParams();
+  for (const [key, , min, max, step, name] of policyControls) {
+    const value = selection.input[key];
+    const scaled = value * sliderScale(key);
+    const onGrid = Number((min + Math.round((scaled - min) / step) * step).toFixed(2));
+    if (!Number.isFinite(value) || onGrid < min || onGrid > max || Math.abs(scaled - onGrid) > 1e-10) {
+      return presetState(defaultPolicy[2], "fallback");
+    }
+    input[key] = Number((onGrid / sliderScale(key)).toFixed(4));
+    params.set(name, String(onGrid));
+  }
+  const policyResult = simulateCentralBankPolicy(input);
+  // A hand-adjusted scenario stays custom even if it coincides with a named calibration.
+  policyResult.metadata.label = "政策情景 · 零息即期 · 自定义";
+  return {
+    preset: null, input, policyResult, activeCurve: policyResult, query: `?${params}`,
+    status: "resolved", guidance: null,
+  };
+}
+
+/** A custom link must specify all seven controls, with no competing preset or implicit defaults. */
+export function parseCurveState(query: CurveQuery): CurveState {
   const params = typeof query === "string" ? new URLSearchParams(query) : query;
   const ids = params.getAll("preset");
-  return ids.length === 1 && ids[0] === articleCurvePreset.id ? articleCurvePreset : null;
+  const custom = policyControls.some(([, , , , , name]) => params.getAll(name).length > 0);
+  if (policyControls.some(([key]) => params.getAll(key).length > 0)) return presetState(defaultPolicy[2], "fallback");
+  if (!custom && ids.length === 1) return presetState(ids[0]);
+  if (ids.length) return presetState(defaultPolicy[2], "fallback");
+  if (!custom) return presetState(defaultPolicy[2], "default");
+  const input = { ...steadyPolicy };
+  for (const [key, , , , , name] of policyControls) {
+    const values = params.getAll(name);
+    if (values.length !== 1 || !/^-?\d{1,2}(?:\.\d{1,2})?$/.test(values[0])) {
+      return presetState(defaultPolicy[2], "fallback");
+    }
+    input[key] = Number(values[0]) / sliderScale(key);
+  }
+  return resolveCurveState({ preset: null, input });
+}
+
+export function serializeCurveState(selection: CurveSelection) {
+  return resolveCurveState(selection).query;
+}
+
+export const articleCurveHref = "/sandbox/" + serializeCurveState({ preset: articleCurvePreset.id });
+
+/** Accept window.location.search or a read-only URLSearchParams. Ignore coefficient overrides. */
+export function parseCurvePreset(query: CurveQuery) {
+  return parseCurveState(query).preset === articleCurvePreset.id ? articleCurvePreset : null;
 }
 
 /** Cross-section by maturity, not a time series. Read with pandas.read_csv(..., comment="#"). */

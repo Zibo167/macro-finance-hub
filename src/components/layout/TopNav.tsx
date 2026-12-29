@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ArrowUpRight, Menu } from "lucide-react";
+import { ArrowUpRight, Lock, Menu } from "lucide-react";
 import { SearchTrigger } from "@/components/search/GlobalSearchDialog";
 import { Drawer } from "@/components/ui/Drawer";
 import { BrandMark } from "@/components/ui/BrandMark";
@@ -29,6 +29,9 @@ function Navigation() {
       <Link href="/sandbox/" aria-current={path.startsWith("/sandbox") ? "page" : undefined}>实战操演</Link>
       <Link href="/data/" aria-current={path.startsWith("/data") ? "page" : undefined}>数据看板</Link>
       <Link href="/workbench/" aria-current={path.startsWith("/workbench") ? "page" : undefined}>计量工作台</Link>
+      <Link href="/private/" prefetch={false} className="private-nav-link" aria-current={path.startsWith("/private") ? "page" : undefined}>
+        <Lock size={13} strokeWidth={1.75} />私人研究
+      </Link>
     </nav>
   );
 }

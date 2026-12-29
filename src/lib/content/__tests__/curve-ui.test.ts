@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { PolicyLab } from "@/components/sandbox/PolicyLab";
 import { ArticleCurveReproduce } from "@/components/ui/ArticleCurveReproduce";
-import { articleCurveHref, articleCurvePreset, curveCsv, curveReproductionCode } from "@/lib/quant/curvePresets";
+import { articleCurveHref, articleCurvePreset, curveCsv, curveReproductionCode, parseCurveState } from "@/lib/quant/curvePresets";
 import { simulateCentralBankPolicy, steadyPolicy } from "@/lib/quant/monetary";
 import { button, click, download, mount } from "./dom";
 
@@ -78,5 +78,45 @@ describe("文章曲线与政策操演", () => {
     await click(button(page, "复制 Python"));
     expect(page.textContent).toContain("请展开下方脚本手动复制");
     expect(page.querySelector("code")?.textContent).toContain('params["policyRate"]');
+  });
+
+  it("F1 两处基准按钮、自定义滑块和前进后退同步地址、激活项及导出", async () => {
+    window.history.replaceState(null, "", articleCurveHref);
+    const page = await mount(createElement(PolicyLab));
+    async function navigate(direction: "back" | "forward") {
+      await act(async () => {
+        const changed = new Promise<void>(done => window.addEventListener("popstate", () => done(), { once: true }));
+        window.history[direction]();
+        await changed;
+      });
+    }
+    for (const label of ["切换至政策", "基准稳健"]) {
+      await click(button(page.querySelector<HTMLElement>(label === "基准稳健" ? ".lab-choices" : ".article-preset-banner")!, label));
+      expect(window.location.search).toBe("?preset=steady");
+      expect(page.querySelector(".lab-choices [aria-pressed=true]")?.textContent).toContain("基准稳健");
+      expect(page.querySelector(".lab-stats")?.textContent).toContain("+70.2bp");
+      await navigate("back");
+      expect(window.location.search).toBe("?preset=article-table-1");
+      expect(page.querySelector(".lab-stats")?.textContent).toContain("+54.03bp");
+    }
+    await navigate("forward");
+    expect(window.location.search).toBe("?preset=steady");
+    const slider = page.querySelector<HTMLInputElement>('input[aria-label="央行政策利率"]')!;
+    for (const value of [3, 3.05]) {
+      await act(async () => {
+        slider.valueAsNumber = value;
+        slider.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    const restored = parseCurveState(window.location.search);
+    expect(restored.preset).toBeNull();
+    expect(restored.input.policyRate).toBe(0.0305);
+    expect(page.querySelector(".lab-choices [aria-pressed=true]")).toBeNull();
+    expect(page.querySelector("code")?.textContent).toBe(curveReproductionCode(restored.activeCurve));
+    expect(await download(page, "导出带口径 CSV")).toBe(curveCsv(restored.activeCurve));
+    await navigate("back");
+    expect(window.location.search).toBe("?preset=steady");
+    await navigate("forward");
+    expect(slider.valueAsNumber).toBe(3.05);
   });
 });

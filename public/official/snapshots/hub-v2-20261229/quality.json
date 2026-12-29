@@ -1,0 +1,33 @@
+{
+  "snapshotId": "hub-v2-20261229",
+  "contentHash": "2ce1689c18e632662de6caf6e60f7e84ec98777413663a72acce2f18a44c180a",
+  "validatedAt": "2026-12-29T08:55:03Z",
+  "result": "passed",
+  "previous": null,
+  "changes": {},
+  "us": {
+    "monthCount": 36,
+    "validPairs": 749,
+    "byYear": {
+      "2023": 250,
+      "2024": 250,
+      "2025": 249
+    },
+    "lastPairDate": "2025-12-31",
+    "missingLegs": [],
+    "partialMonth": null,
+    "asOf": "2025-12-31",
+    "calendar": "not_independently_verified",
+    "point_in_time": "unverified"
+  },
+  "cn": {
+    "factCount": 7,
+    "observationMonths": [
+      "2024-12",
+      "2025-01",
+      "2025-12"
+    ],
+    "timePrecision": "Asia/Shanghai end of day",
+    "coverage": "sparse_vintages"
+  }
+}

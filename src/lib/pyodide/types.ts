@@ -12,6 +12,8 @@ export type ModelData = {
   dates: string[];
   columns: string[];
   values: (number | null)[][];
+  /** Original legs in formula order, aligned with dates, when estimating a derived series. */
+  spreadInputs?: [number | null, number | null][];
   metadata?: MetricMetadata;
   sourceWasUnsorted?: boolean;
   gapStrategy?: GapStrategy;
@@ -22,7 +24,10 @@ export type Settings = {
   adf: AdfSettings;
   arima: { p: 0 | 1 | 2 | 3; d: 0 | 1 | 2 | "auto"; q: 0 | 1 | 2; h: number; adfSettings?: AdfSettings };
   garch: { transform: Transform; periodsPerYear: number };
-  coint_var: { y: string; x: string; lag: "auto" | Lag; mode: VarMode; adfSettings?: AdfSettings };
+  coint_var: {
+    y: string; x: string; lag: "auto" | Lag; mode: VarMode;
+    adfSettings?: AdfSettings; exploratory?: boolean;
+  };
 };
 
 export type ModelRequest = {
@@ -40,6 +45,7 @@ export type TestResult = {
 };
 export type AdfRow = TestResult & {
   usedLag: number;
+  /** Regression observations after transformation and lag loss, not the level sample size. */
   nObs: number;
   isStationary5pct: boolean;
   disagreement: boolean;
@@ -111,6 +117,7 @@ export type GarchResult = Fit & {
   standardizedResiduals: number[];
 };
 
+export type AutoVarGate = "pause" | "review_transform" | "continue_diagnostics";
 export type CointVarResult = {
   task: "coint_var";
   dates: string[];
@@ -126,7 +133,11 @@ export type CointVarResult = {
     rSquared: number;
     residuals: number[];
   };
-  lag: Lag;
+  autoGate: AutoVarGate;
+  varPaused: boolean;
+  exploratory: boolean;
+  uncertainVariables: string[];
+  lag: Lag | null;
   mode: Exclude<VarMode, "auto">;
   varTransform: {
     requested: VarMode;
@@ -138,9 +149,9 @@ export type CointVarResult = {
     interpretation: string;
     warning: string | null;
   };
-  stable: boolean;
-  // [horizon 0..12][response][impulse] in columns order.
-  irf: { orth_irfs: number[][][]; stderr: number[][][]; lower: number[][][]; upper: number[][][] };
+  stable: boolean | null;
+  // [horizon 0..12][response][impulse] in columns order; null when automatic VAR is paused.
+  irf: { orth_irfs: number[][][]; stderr: number[][][]; lower: number[][][]; upper: number[][][] } | null;
 };
 export type ModelSample = Omit<PreparedTimeSeries, "rows">;
 export type ModelResult = {
@@ -161,6 +172,16 @@ export type EngineStatus = {
 export type WorkerRequest =
   | { type: "init"; scripts: Record<Task, string> }
   | ({ type: "run"; requestId: number } & ModelRequest);
+export type ModelIssue = {
+  headline: string;
+  guidance: string;
+  diagnosticDetails: { raw: string; adfEvidence?: AdfEvidence };
+} & (
+  | { kind: "statistical_block"; code: "statistical_precondition" | "undetermined_order" | "time_gap"
+      | "insufficient_sample" | "invalid_spread"; suggestedAction: "return_adf" | "inspect_diagnostics" }
+  | { kind: "runtime_error"; code: "engine_load" | "worker_start" | "worker_message" | "execution" | "timeout";
+      suggestedAction: "reset_engine" }
+);
 export type WorkerResponse = EngineStatus
   | { type: "result"; requestId: number; result: ModelResult }
-  | { type: "error"; requestId?: number; message: string; fatal: boolean };
+  | ({ type: "error"; requestId?: number; fatal: boolean } & ModelIssue);

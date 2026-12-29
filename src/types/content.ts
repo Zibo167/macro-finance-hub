@@ -67,3 +67,32 @@ export interface SearchResult {
   href: string;
   snippet: string;
 }
+
+export const catalogGroups = {
+  model: "计量模型",
+  indicator: "派生指标",
+  dataset: "数据集",
+  article: "知识库文章",
+  policy: "政策操演",
+  scenario: "情景测验题",
+} as const;
+
+export type CatalogType = keyof typeof catalogGroups;
+export type CatalogSource = "历史观测" | "教学模拟" | "文章模型" | "政策情景" | "研究工具";
+
+export interface CatalogEntry {
+  id: string;
+  type: CatalogType;
+  group: (typeof catalogGroups)[CatalogType];
+  sourceKind: CatalogSource;
+  title: string;
+  href: string;
+  summary: string;
+  aliases: string[];
+  article?: SearchEntry;
+}
+
+export interface CatalogResults {
+  groups: { type: CatalogType; group: CatalogEntry["group"]; entries: CatalogEntry[] }[];
+  directionNotice: { message: string; label: string; href: string } | null;
+}

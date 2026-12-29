@@ -1,12 +1,20 @@
 import { disciplines, type SearchEntry, type SearchResult } from "@/types/content";
 
+/** Keep ordered differences intact, including spaces between a tenor and its unit. */
+export function normalizeSearchQuery(query: string): string {
+  return query.normalize("NFKC").toLowerCase()
+    .replace(/\s+/g, " ").trim().replace(/ ?[‐‑–—−-] ?/g, "-")
+    .replace(/(\d) y\b/g, "$1y").replace(/m ([12])\b/g, "m$1")
+    .replace(/\ba ?d ?f\b/g, "adf").replace(/\ba ?r ?i ?m ?a\b/g, "arima");
+}
+
 export function tokenize(query: string): string[] {
-  const terms = query.toLowerCase().split(/[\s，,、；;‐‑–—−-]+/);
+  const terms = normalizeSearchQuery(query).split(/[\s,、;]+/);
   return [...new Set(terms.filter(Boolean))];
 }
 
 function excerpt(text: string, terms: string[]): string {
-  const lower = text.toLowerCase();
+  const lower = normalizeSearchQuery(text);
   const hits = terms.map((term) => lower.indexOf(term)).filter((pos) => pos >= 0);
   if (hits.length === 0) return text;
   const start = Math.max(0, Math.min(...hits) - 20);
@@ -27,13 +35,13 @@ export function searchArticles(index: readonly SearchEntry[], query: string): Se
       article.subtitle, article.summary, article.discipline,
       discipline.topics[article.chapter - 1], ...article.tags, ...article.formulas,
     ];
-    const title = `${article.title} ${discipline.name}`.toLowerCase();
-    const fields = metadata.join(" ").toLowerCase();
+    const title = normalizeSearchQuery(`${article.title} ${discipline.name}`);
+    const fields = normalizeSearchQuery(metadata.join(" "));
     const sections = article.sections.map(({ id, title, text }) => ({
       id,
       text: title && text ? `${title} · ${text}` : title || text,
-      heading: title.toLowerCase(),
-      body: text.toLowerCase(),
+      heading: normalizeSearchQuery(title),
+      body: normalizeSearchQuery(text),
     }));
 
     // Each term must occur somewhere in the article, even when the terms span fields.
@@ -47,7 +55,7 @@ export function searchArticles(index: readonly SearchEntry[], query: string): Se
 
     let href = article.href;
     let snippet = metadata.find((value) =>
-      terms.some((term) => !title.includes(term) && value.toLowerCase().includes(term)),
+      terms.some((term) => !title.includes(term) && normalizeSearchQuery(value).includes(term)),
     ) ?? article.summary;
     // A broad tag such as CIP must not hide a more specific match in the body.
     const bodyTerms = terms.filter((_, i) => weights[i] <= 2);

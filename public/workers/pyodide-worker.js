@@ -64,16 +64,24 @@ async function handle({ type, requestId, task, payload, scripts: sources }) {
       const json = await runtime.runPythonAsync(scripts[task], { globals });
       const result = JSON.parse(json);
       if (result.task !== task) throw new Error("模型返回的结果类型不符。");
-      self.postMessage({ type: "result", requestId, result });
+      if (result.kind === "statistical_block") {
+        self.postMessage({ type: "error", requestId, fatal: false, ...result });
+      } else {
+        self.postMessage({ type: "result", requestId, result });
+      }
     } finally {
       globals.clear();
       globals.destroy();
     }
     ready();
   } catch (error) {
-    const detail = String(error.message || error).trim().split("\n").pop();
-    const message = runtime ? detail : "引擎加载失败，请检查网络后重试。" + detail;
-    self.postMessage({ type: "error", requestId, message, fatal: !runtime });
+    self.postMessage({
+      type: "error", requestId, fatal: !runtime, kind: "runtime_error",
+      code: runtime ? "execution" : "engine_load", suggestedAction: "reset_engine",
+      headline: runtime ? "本地计算发生异常。" : "计算引擎加载失败。",
+      guidance: runtime ? "请重置引擎后重新运行，若仍失败请保留诊断详情。" : "请检查网络连接与浏览器加载权限，重置引擎后重试。",
+      diagnosticDetails: { raw: String(error?.message || error) },
+    });
     if (runtime) ready();
   }
 }

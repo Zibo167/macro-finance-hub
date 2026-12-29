@@ -11,7 +11,7 @@ import {
 } from "../datasets";
 import { articleCurvePreset } from "../curvePresets";
 import { simulateCentralBankPolicy, steadyPolicy } from "../monetary";
-import { metadataComment, type MetricMetadata } from "../metadata";
+import { asUpload, metadataComment, readMetadata, type MetricMetadata } from "../metadata";
 
 const read = (path: string) => readFile(join("public", path), "utf8");
 const python = ["python", "python3"].find(cmd => spawnSync(cmd, ["-V"]).status === 0);
@@ -24,9 +24,10 @@ describe("页面、CSV 与复现脚本使用相同的来源与口径", () => {
     const csv = serializeDatasetToCsv({ ...data, rows });
     expect(csv).toMatch(/^# macro-finance-v1 [^\r\n]+\r\ndate,/);
     const parsed = parseMacroCsv("\uFEFF" + csv);
-    expect(parsed).toEqual(selected);
-    expect(spreadReproductionCode(parsed)).toBe(spreadReproductionCode(selected));
-    const metadata = parsed.metadata!;
+    const imported = { ...selected, sourceKind: "upload" as const, metadata: asUpload(selected.metadata!) };
+    expect(parsed).toEqual(imported);
+    expect(spreadReproductionCode(parsed)).toBe(spreadReproductionCode(imported));
+    const metadata = readMetadata(csv).metadata!;
     expect(metadata).toMatchObject({
       kind: "simulation", source: meta.path, version: "84ed514",
       sample: { start: rows[0].date, end: rows.at(-1)?.date, count: rows.length },
@@ -69,14 +70,14 @@ describe("页面、CSV 与复现脚本使用相同的来源与口径", () => {
     const shown = dashboardSpread(rows, spread, data.metadata);
     const csv = serializeDatasetToCsv({ ...data, rows, metadata: shown.metadata });
     const imported = parseMacroCsv(csv);
-    expect(imported.metadata).toEqual(shown.metadata);
+    expect(imported.metadata).toEqual(asUpload(shown.metadata!));
     expect(imported.metadata?.spread?.sample).toEqual({ start: "2025-09", end: "2025-11", count: 2 });
     expect(describeUpload("rates.csv", imported).defaultSpread).toEqual(["cn_10y", "us_10y"]);
     expect(describeUpload("rates.csv", imported).alternativeSpread).toEqual(["us_10y", "us_2y"]);
     const run = spawnSync(python!, ["-X", "utf8", "-"], { input: spreadReproductionCode(imported), encoding: "utf8" });
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({
-      metadata: shown.metadata, latest: shown.latest, values: rows.map((row, i) => [row.date, shown.values[i]]),
+      metadata: imported.metadata, latest: shown.latest, values: rows.map((row, i) => [row.date, shown.values[i]]),
     });
   });
 

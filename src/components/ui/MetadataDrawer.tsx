@@ -9,7 +9,8 @@ const kindLabels: Record<MetricMetadata["kind"], string> = {
   policy: "政策情景",
   simulation: "教学模拟",
   history: "历史观测",
-  upload: "本地 CSV",
+  upload: "用户导入",
+  private: "私人研究",
 };
 
 const parameterLabels: Record<string, string> = {
@@ -54,9 +55,21 @@ const parameterLabels: Record<string, string> = {
   y: "因变量 Y",
   x: "自变量 X",
   mode: "VAR 实际变换",
+  varGate: "VAR 准入状态",
+  aggregation: "聚合口径",
+  definition: "统计口径",
+  asOf: "北京时间日终截止",
 };
 
-function formatParamValue(key: string, value: string | number, unit?: string) {
+const timePrecisionLabels = {
+  unknown: "未核实公告时点（不可用于严格实时回测）",
+  cn_eod: "北京时间日终可见（不可视作盘中已知）",
+  timestamp: "精确发布时间戳",
+} as const;
+
+function formatParamValue(key: string, value: string | number | boolean | null | undefined, unit?: string) {
+  if (value == null) return "—";
+  if (typeof value === "boolean") return value ? "是" : "否";
   if (typeof value === "string") return value;
   const formatted = Number.isInteger(value) ? String(value) : Number(value.toFixed(6)).toString();
   if (!unit) return formatted;
@@ -119,7 +132,9 @@ export function MetadataDrawer({
           </div>
           <div>
             <dt>数据来源</dt>
-            <dd className="meta-mono">{metadata.source}</dd>
+            <dd className="meta-mono">{metadata.claimedSource
+              ? `文件声明 · ${metadata.claimedSource}（${metadata.verifiedAgainstSnapshot ? "已核对快照" : "未经核对"}）`
+              : metadata.source}</dd>
           </div>
           <div>
             <dt>数据版本</dt>
@@ -150,6 +165,56 @@ export function MetadataDrawer({
               <dt>原始观测日期</dt>
               <dd className="meta-mono">{metadata.observationDate}</dd>
             </div>
+          )}
+          {metadata.snapshotId && (
+            <div>
+              <dt>快照标识与摘要</dt>
+              <dd className="meta-mono" title={metadata.contentHash}>
+                {metadata.snapshotId}
+                {metadata.contentHash ? ` · ${metadata.contentHash.slice(0, 12)}…` : ""}
+              </dd>
+            </div>
+          )}
+          {metadata.sourceKind === "official" && (
+            <>
+              {metadata.definition && (
+                <div>
+                  <dt>统计定义与口径</dt>
+                  <dd>{metadata.definition}{metadata.aggregation ? `（${metadata.aggregation === "mean" ? "月内有效日均值" : "月末最后有效值"}）` : ""}</dd>
+                </div>
+              )}
+              {metadata.asOf && (
+                <div>
+                  <dt>截止日终（asOf）</dt>
+                  <dd className="meta-mono">{metadata.asOf}</dd>
+                </div>
+              )}
+              {metadata.timePrecision && (
+                <div>
+                  <dt>发布时点精度</dt>
+                  <dd>
+                    {timePrecisionLabels[metadata.timePrecision]}
+                    {metadata.point_in_time === "unverified" ? " · point_in_time = unverified" : ""}
+                  </dd>
+                </div>
+              )}
+              {typeof metadata.validCount === "number" && (
+                <div>
+                  <dt>有效配对覆盖</dt>
+                  <dd>
+                    {metadata.validCount} {metadata.seriesId === "us_treasury_par_yield" ? "个有效配对日" : "个可见观察月"}
+                    {metadata.lastPairDate ? ` · 最近配对 ${metadata.lastPairDate}` : ""}
+                    {metadata.qualityFlag ? ` · ${metadata.qualityFlag}` : ""}
+                  </dd>
+                </div>
+              )}
+              {metadata.retrievedAt && (
+                <div>
+                  <dt>本地保存时间（UTC）</dt>
+                  <dd className="meta-mono">{metadata.retrievedAt}</dd>
+                </div>
+              )}
+            </>
           )}
           <div className="meta-wide">
             <dt>计算变换</dt>

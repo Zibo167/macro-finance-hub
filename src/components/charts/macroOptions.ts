@@ -2,7 +2,7 @@ import type {
   EChartsOption, LineSeriesOption, TooltipComponentOption, XAxisComponentOption, YAxisComponentOption,
 } from "echarts";
 import { format } from "echarts/core";
-import { normalizeBase100, type MacroRow } from "@/lib/quant/csv";
+import { normalizeBase100, type MacroRow, type PairCorrelationInfo } from "@/lib/quant/csv";
 import type { MacroColumn } from "@/lib/quant/datasets";
 import { ink } from "./EChartsClient";
 
@@ -138,18 +138,28 @@ export function spreadOptions(
 }
 
 export function correlationOptions(
-  columns: readonly MacroColumn[], matrix: readonly (readonly (number | null)[])[],
+  columns: readonly MacroColumn[],
+  matrix: readonly (readonly (number | null)[])[],
+  details?: readonly (readonly PairCorrelationInfo[])[],
 ): EChartsOption {
   const labels = columns.map(c => c.label);
-  const data = matrix.flatMap((row, y) => row.map((r, x) => ({
-    // ECharts skips cells with null coordinates. Bypass the color scale for missing values.
-    value: [x, y, r ?? 0], visualMap: r !== null,
-    itemStyle: r === null ? { color: ink.surface } : undefined,
-    label: {
-      formatter: r === null ? "—" : r.toFixed(2),
-      color: r === null ? ink.muted : Math.abs(r) >= 0.6 ? ink.paper : ink.text,
-    },
-  })));
+  const data = matrix.flatMap((row, y) => row.map((rawR, x) => {
+    const info = x !== y ? details?.[y]?.[x] : undefined;
+    const r = info ? (info.show ? info.r : null) : rawR;
+    const cellText = r === null
+      ? (info ? info.label : "—")
+      : r.toFixed(2);
+    return {
+      // ECharts skips cells with null coordinates. Bypass the color scale for missing values.
+      value: [x, y, r ?? 0], visualMap: r !== null,
+      itemStyle: r === null ? { color: ink.surface } : undefined,
+      label: {
+        formatter: cellText,
+        fontSize: r === null && info ? 11 : 13,
+        color: r === null ? ink.muted : Math.abs(r) >= 0.6 ? ink.paper : ink.text,
+      },
+    };
+  }));
   const axis = {
     type: "category", data: labels, axisLine: { show: false }, axisTick: { show: false },
     splitArea: { show: false }, splitLine: { show: false },
@@ -171,8 +181,17 @@ export function correlationOptions(
       formatter: params => {
         const { dataIndex } = Array.isArray(params) ? params[0] : params;
         const [x, y] = data[dataIndex].value;
-        return format.encodeHTML(labels[y] + " × " + labels[x]) + "<br>" + (matrix[y][x] === null
-          ? "有效配对不足或序列无波动" : "r = " + matrix[y][x].toFixed(4));
+        const info = x !== y ? details?.[y]?.[x] : undefined;
+        const head = format.encodeHTML(labels[y] + " × " + labels[x]) + "<br>";
+        if (info && !info.show) {
+          return head + format.encodeHTML(`${info.label}（共同有效配对 n = ${info.n}）`);
+        }
+        const value = info ? info.r : matrix[y][x];
+        if (value === null) return head + "有效配对不足或序列无波动";
+        const suffix = info?.status === "descriptive"
+          ? ` · n = ${info.n}（${info.label}）`
+          : info ? ` · n = ${info.n}` : "";
+        return head + "r = " + value.toFixed(4) + format.encodeHTML(suffix);
       },
     },
     series: [{

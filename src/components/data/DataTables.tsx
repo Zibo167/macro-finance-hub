@@ -2,20 +2,28 @@ import { useMemo, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { EChartsClient } from "@/components/charts/EChartsClient";
 import { correlationOptions } from "@/components/charts/macroOptions";
-import type { computeSeriesStats, MacroRow } from "@/lib/quant/csv";
+import type { computeSeriesStats, MacroRow, PairCorrelationInfo } from "@/lib/quant/csv";
 import type { MacroColumn } from "@/lib/quant/datasets";
 import { numberText } from "./format";
 
-export function Correlation({ columns, matrix, primary }: {
+export function Correlation({ columns, matrix, primary, details, contiguous = true, gapMonths = 0 }: {
   columns: MacroColumn[];
   matrix: (number | null)[][];
   primary: MacroColumn;
+  details?: PairCorrelationInfo[][];
+  contiguous?: boolean;
+  gapMonths?: number;
 }) {
-  const option = useMemo(() => correlationOptions(columns, matrix), [columns, matrix]);
-  const peers = matrix[columns.indexOf(primary)]
-    .map((r, i) => ({ r, column: columns[i] }))
-    .filter(item => item.column !== primary)
+  const option = useMemo(() => correlationOptions(columns, matrix, details), [columns, matrix, details]);
+  const primaryIdx = columns.indexOf(primary);
+  const allPeers = matrix[primaryIdx]
+    .map((r, i) => ({ r, info: details?.[primaryIdx]?.[i], column: columns[i] }))
+    .filter(item => item.column !== primary);
+  const rankablePeers = allPeers
+    .filter(item => !item.info || item.info.show)
     .sort((a, b) => (b.r === null ? -1 : Math.abs(b.r)) - (a.r === null ? -1 : Math.abs(a.r)));
+  const excludedPeers = allPeers.filter(item => item.info && !item.info.show);
+  const hasDescriptive = allPeers.some(item => item.info?.status === "descriptive");
   return (
     <section className="data-panel">
       <div className="data-heading">
@@ -28,22 +36,45 @@ export function Correlation({ columns, matrix, primary }: {
             <EChartsClient label="皮尔逊相关系数热力图，蓝色正相关，红色负相关" option={option} />
           </div>
         </div>
-        {peers.length > 0 && <div className="data-ranking">
+        {allPeers.length > 0 && <div className="data-ranking">
           <h3>与{primary.label}的相关性</h3>
-          <ul>
-            {peers.map(({ column, r }) => (
-              <li key={column.key}>
-                <span>{column.label}</span>
-                <span className="data-bar" aria-hidden="true">
-                  <span data-negative={r !== null && r < 0} style={{ width: Math.abs(r ?? 0) * 50 + "%" }} />
-                </span>
-                <b>{numberText(r, 2, true)}</b>
-              </li>
-            ))}
-          </ul>
+          {rankablePeers.length > 0 ? (
+            <ul>
+              {rankablePeers.map(({ column, r, info }) => (
+                <li key={column.key}>
+                  <span>
+                    {column.label}
+                    {info?.status === "descriptive" && (
+                      <small className="corr-inline-note">（n={info.n} · 仅作描述）</small>
+                    )}
+                  </span>
+                  <span className="data-bar" aria-hidden="true">
+                    <span data-negative={r !== null && r < 0} style={{ width: Math.abs(r ?? 0) * 50 + "%" }} />
+                  </span>
+                  <b>{numberText(r, 2, true)}</b>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="lab-note">
+              {excludedPeers[0]?.info
+                ? `${excludedPeers[0].info.label}（有效配对 n = ${excludedPeers[0].info.n}），不纳入相关性排名。`
+                : "暂无满足配对门槛的相关性排名。"}
+            </p>
+          )}
+          {rankablePeers.length > 0 && excludedPeers.length > 0 && (
+            <p className="lab-note">
+              已排除 {excludedPeers.length} 项{excludedPeers[0].info?.label ?? "样本不足"}指标。
+            </p>
+          )}
         </div>}
       </div>
-      <p className="lab-note">皮尔逊相关系数按两列共同有效的观测计算。样本少于两期或任一列无波动时，非对角项显示为“—”。</p>
+      <p className="lab-note">
+        皮尔逊相关系数按同日期共同有限观测逐对计数（零值有效，空值不转零）。有效配对不足 3 对显示“样本不足”，任一列无波动显示“无波动”，均不纳入排名。
+        {(hasDescriptive || !contiguous) && (
+          <> 当前存在极小样本（n = 3）或时间断点{gapMonths > 0 ? `（缺 ${gapMonths} 个月）` : ""}，相关系数仅作描述，不可作趋势或因果推断。</>
+        )}
+      </p>
     </section>
   );
 }

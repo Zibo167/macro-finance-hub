@@ -1,54 +1,79 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Cpu, Database, FileUp, RotateCcw, Zap } from "lucide-react";
-import { PyodideClient } from "@/lib/pyodide/client";
-import type { EngineStatus, ModelRequest } from "@/lib/pyodide/types";
-import { parseMacroCsv, type MacroDataset } from "@/lib/quant/csv";
-import { annotateDataset, describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import { CheckCircle2, Cpu, Database, FileUp, RotateCcw, TriangleAlert, Zap } from "lucide-react";
+import { ModelRunError, PyodideClient } from "@/lib/pyodide/client";
+import { verifyOfficialUpload } from "@/lib/official/datasets";
+import { restoreDashboardTransfer } from "@/lib/official/transfer";
+import type { EngineStatus, ModelIssue, ModelRequest, Task } from "@/lib/pyodide/types";
+import type { MacroDataset } from "@/lib/quant/csv";
+import { describeUpload, macroDatasets, type DatasetMeta } from "@/lib/quant/datasets";
+import { parseWorkbenchQuery } from "@/lib/search/links";
 import { frequencyLabels } from "@/components/ui/TimeAuditBanner";
 import { ModelPanel } from "./ModelPanel";
 
 export type Source = { data: MacroDataset; meta: DatasetMeta; key: string };
 
-function readTransfer(): Source | null {
-  const raw = sessionStorage.getItem("macro.workbench.csv");
-  if (!raw) return null;
-  const { name, csv, id } = JSON.parse(raw);
-  if (typeof name !== "string" || typeof csv !== "string") throw new Error();
-  const data = parseMacroCsv(csv);
-  const builtin = macroDatasets.find(m => m.id === id && m.columns.length === data.columns.length &&
-    m.columns.every((c, i) => c.key === data.columns[i]));
-  const meta = builtin ?? describeUpload(name, data);
-  return { data: data.metadata ? data : annotateDataset(data, meta), meta, key: "dashboard" };
-}
-
 export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
   const [dashboard, setDashboard] = useState<Source | null>(null);
   const [upload, setUpload] = useState<Source | null>(null);
   const [sourceKey, setSourceKey] = useState(macroDatasets[0].id);
+  const [requestedTask, setRequestedTask] = useState<{ task: Task; version: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
+  const [engineIssue, setEngineIssue] = useState<ModelIssue | null>(null);
   const [status, setStatus] = useState<EngineStatus | null>(null);
-  const [client] = useState(() => new PyodideClient(setStatus, setError));
+  const [client] = useState(() => new PyodideClient(
+    setStatus,
+    (message, issue) => {
+      setError(message);
+      setEngineIssue(issue);
+    },
+  ));
   const [busy, setBusy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
 
   useEffect(() => {
-    const fromDashboard = new URLSearchParams(window.location.search).get("from") === "data";
-    try {
-      const saved = readTransfer();
-      setDashboard(saved);
-      if (fromDashboard) {
-        if (!saved) throw new Error();
-        setSourceKey(saved.key);
-      }
-    } catch {
-      if (fromDashboard) setError("无法读取看板样本，请重新送入或直接导入 CSV。");
+    function syncTaskFromSearch(search: string) {
+      const parsed = parseWorkbenchQuery(search);
+      if (parsed) setRequestedTask(prev => ({ task: parsed.task, version: (prev?.version ?? 0) + 1 }));
     }
-    return () => client.reset();
-  }, [client]);
+    syncTaskFromSearch(window.location.search);
+    const onPop = () => syncTaskFromSearch(window.location.search);
+    const onNavigate = (event: Event) => {
+      const detail = (event as CustomEvent<{ search?: string }>).detail;
+      syncTaskFromSearch(detail?.search ?? window.location.search);
+    };
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("macro:navigate", onNavigate);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("macro:navigate", onNavigate);
+    };
+  }, []);
+
+  useEffect(() => {
+    const fromDashboard = new URLSearchParams(window.location.search).get("from") === "data";
+    const current = ticket.current;
+    let active = true;
+    async function restore() {
+      try {
+        const raw = sessionStorage.getItem("macro.workbench.csv");
+        if (!raw) throw new Error();
+        const saved = await restoreDashboardTransfer(raw, datasets);
+        if (!active) return;
+        setDashboard({ ...saved, key: "dashboard" });
+        if (fromDashboard && current === ticket.current) setSourceKey("dashboard");
+      } catch {
+        if (active && fromDashboard && current === ticket.current) {
+          setError("无法核对看板样本，请重新送入或直接导入 CSV。");
+        }
+      }
+    }
+    void restore();
+    return () => { active = false; client.reset(); };
+  }, [client, datasets]);
 
   const sources = useMemo(() => {
     const list: Source[] = macroDatasets.map((meta, i) => ({ key: meta.id, meta, data: datasets[i] }));
@@ -65,7 +90,14 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
   function choose(key: string) {
     ticket.current++;
     setError("");
+    setEngineIssue(null);
     setSourceKey(key);
+  }
+
+  function resetEngine() {
+    client.reset();
+    setError("");
+    setEngineIssue(null);
   }
 
   async function importFile(files: FileList) {
@@ -76,11 +108,20 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
       return;
     }
     try {
-      const data = parseMacroCsv(await file.text());
+      const raw = await file.text();
+      const verified = await verifyOfficialUpload(raw);
       if (current !== ticket.current) return;
       const key = "local-" + current;
-      const meta = describeUpload(file.name, data);
-      setUpload({ key, data: annotateDataset(data, meta), meta });
+      const meta = describeUpload(file.name, verified);
+      const data = verified.metadata?.verifiedAgainstSnapshot
+        ? verified
+        : {
+          ...verified,
+          metadata: verified.metadata
+            ? { ...verified.metadata, source: verified.metadata.source === "本地 CSV" ? file.name : verified.metadata.source }
+            : undefined,
+        };
+      setUpload({ key, data, meta });
       choose(key);
     } catch (caught) {
       if (current === ticket.current) setError(caught instanceof Error ? caught.message : "无法读取 CSV。");
@@ -91,12 +132,21 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
     ticket.current++;
     setBusy(true);
     setError("");
+    setEngineIssue(null);
     try {
       return await client.run(request);
     } finally {
       setBusy(false);
     }
   }
+
+  const panelKey = [
+    sourceKey,
+    metadata?.snapshotId ?? metadata?.version ?? "",
+    rows[0]?.date ?? "",
+    rows.at(-1)?.date ?? "",
+    columns.join(","),
+  ].join("|");
 
   return (
     <div className="wrap workbench tabular-nums" data-dragging={dragging}
@@ -126,14 +176,19 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
             <p>{status?.message ?? "待机 · 首次运行时联网加载"}</p>
           </div>
           {status ? (
-            <button type="button" className="data-link" onClick={() => {
-              client.reset();
-              setError("");
-            }}><RotateCcw size={15} strokeWidth={1.65} />重置引擎</button>
+            <button type="button" className="data-link" onClick={resetEngine}>
+              <RotateCcw size={15} strokeWidth={1.65} />重置引擎
+            </button>
           ) : (
             <button type="button" className="data-link" onClick={() => {
               setError("");
-              try { client.initialize(); } catch { setError("无法启动计算线程，请检查浏览器设置。"); }
+              setEngineIssue(null);
+              try {
+                client.initialize();
+              } catch (caught) {
+                if (caught instanceof ModelRunError) setEngineIssue(caught.issue);
+                else setError("无法启动计算线程，请检查浏览器设置。");
+              }
             }}><Zap size={15} strokeWidth={1.65} />预热引擎</button>
           )}
           {loading && <progress aria-label="引擎准备进度" max={100} value={status.progress} />}
@@ -161,13 +216,50 @@ export function Workbench({ datasets }: { datasets: MacroDataset[] }) {
         <p role="status">
           <span>{origin}{audit.frequency && ` · ${frequencyLabels[audit.frequency]}`}</span>
           {rows[0].date} 至 {rows.at(-1)!.date}　{rows.length} 期 × {columns.length} 项
+          {metadata?.verifiedAgainstSnapshot && (
+            <em className="wb-source-flag wb-source-ok">
+              <CheckCircle2 size={13} strokeWidth={1.65} className="inline mr-0.5 -mt-0.5" />已核对本地官方快照
+            </em>
+          )}
+          {metadata?.claimedSource && !metadata.verifiedAgainstSnapshot && (
+            <em className="wb-source-flag wb-source-warn"> · 声明来源未经核对</em>
+          )}
           {source.data.audit.wasUnsorted && <em className="wb-source-flag"> · 已按日期重排</em>}
           {source.data.audit.before.gapCount > 0 && <em className="wb-source-flag wb-source-warn"> · 原表缺 {source.data.audit.before.gapCount} 期</em>}
         </p>
         <div className="source-description meta">{source.meta.description}</div>
       </div>
-      {error && <p className="data-error" role="alert">{error}</p>}
-      <ModelPanel key={sourceKey} source={source} run={run} busy={busy} loading={loading} />
+      {engineIssue ? (
+        <aside className="wb-issue-card" data-kind={engineIssue.kind} role="alert">
+          <div className="wb-issue-head">
+            <TriangleAlert size={16} strokeWidth={1.65} />
+            <strong>{engineIssue.headline}</strong>
+          </div>
+          <p>{engineIssue.guidance}</p>
+          <div className="wb-issue-actions">
+            <button type="button" className="data-link" onClick={resetEngine}>
+              <RotateCcw size={14} strokeWidth={1.65} />重置引擎
+            </button>
+          </div>
+          {engineIssue.diagnosticDetails.raw && (
+            <details className="wb-issue-details">
+              <summary>查看诊断详情</summary>
+              <pre tabIndex={0}>{engineIssue.diagnosticDetails.raw}</pre>
+            </details>
+          )}
+        </aside>
+      ) : error ? (
+        <p className="data-error" role="alert">{error}</p>
+      ) : null}
+      <ModelPanel
+        key={panelKey}
+        source={source}
+        run={run}
+        busy={busy}
+        loading={loading}
+        requestedTask={requestedTask}
+        onResetEngine={resetEngine}
+      />
     </div>
   );
 }

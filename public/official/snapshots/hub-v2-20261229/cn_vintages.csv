@@ -1,0 +1,8 @@
+period,series_id,definition,vintage,public_by_cn_eod,value_pct,source_url,date_evidence_url,reviewed_on
+2024-12,cn_m1_yoy,legacy,first,2025-01-14,-1.4,https://jrb.ningbo.gov.cn/art/2025/1/14/art_1229023496_58900031.html,https://jrb.ningbo.gov.cn/art/2025/1/14/art_1229023496_58900031.html,2026-12-29
+2024-12,cn_m2_yoy,standard,first,2025-01-14,7.3,https://jrb.ningbo.gov.cn/art/2025/1/14/art_1229023496_58900031.html,https://jrb.ningbo.gov.cn/art/2025/1/14/art_1229023496_58900031.html,2026-12-29
+2024-12,cn_m1_yoy,m1_2025,backcast,2025-02-14,1.2,https://www.pbc.gov.cn/diaochatongjisi/attachDir/2025/12/2025121517172693949.pdf#page=1,https://m.thepaper.cn/newsDetail_forward_30158433?commTag=true,2026-12-29
+2025-01,cn_m1_yoy,m1_2025,first,2025-02-14,0.4,https://jrj.sh.gov.cn/SCGK194/20250217/01ac96e8b04e4226b2bfbe1b28c0f4ab.html,https://finance.cnr.cn/zt/bank/bank2/20250214/t20250214_527071805.shtml,2026-12-29
+2025-01,cn_m2_yoy,standard,first,2025-02-14,7.0,https://jrj.sh.gov.cn/SCGK194/20250217/01ac96e8b04e4226b2bfbe1b28c0f4ab.html,https://finance.cnr.cn/zt/bank/bank2/20250214/t20250214_527071805.shtml,2026-12-29
+2025-12,cn_m1_yoy,m1_2025,first,2026-01-15,3.8,https://jrj.sh.gov.cn/ZXYW178/20260116/88e3368ecfee4e639ae9aa8dd93729c3.html,https://www.pbc.gov.cn/diaochatongjisi/116219/116225/2026011515015720511/index.html,2026-12-29
+2025-12,cn_m2_yoy,standard,first,2026-01-15,8.5,https://jrj.sh.gov.cn/ZXYW178/20260116/88e3368ecfee4e639ae9aa8dd93729c3.html,https://www.pbc.gov.cn/diaochatongjisi/116219/116225/2026011515015720511/index.html,2026-12-29

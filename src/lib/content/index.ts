@@ -12,6 +12,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import type { VFile } from "vfile";
 import { z } from "zod";
+import { buildSearchCatalog } from "@/lib/search/catalog";
 import {
   disciplineIds,
   disciplines,
@@ -136,3 +137,5 @@ export const getSearchIndex = cache(async (): Promise<SearchEntry[]> => {
   const articles = await getArticles();
   return articles.map(({ Content, toc, ...entry }) => entry);
 });
+
+export const getSearchCatalog = cache(async () => buildSearchCatalog(await getSearchIndex()));

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, ArrowRight, Check, CheckCircle2, Copy, Info, Layers, Split } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, Copy, Info, Layers, Play, Split } from "lucide-react";
 import type { EChartsOption } from "echarts";
 import { EChartsClient } from "@/components/charts/EChartsClient";
 import {
@@ -52,15 +52,27 @@ function Plot({ title, option, large = false }: { title: string; option: ECharts
   </figure>;
 }
 
-function Table({ title, headers, footnote, children }: {
+function Table({ title, headers, footnote, wide = false, summaryStrip, children }: {
   title: string;
   headers: string[];
   footnote?: string;
+  wide?: boolean;
+  summaryStrip?: ReactNode;
   children: ReactNode;
 }) {
   return <section className="lab-chart">
-    <h3>{title}</h3>
-    <div className="wb-table">
+    <div className="wb-table-head">
+      <h3>{title}</h3>
+      {wide && <span className="wb-scroll-hint">← 左右滑动或方向键查看全部列 →</span>}
+    </div>
+    {summaryStrip}
+    <div
+      className="wb-table"
+      data-sticky-end={wide ? "true" : undefined}
+      role="region"
+      tabIndex={0}
+      aria-label={`${title}，可左右滚动查看全部列`}
+    >
       <table className="tabular-nums" aria-label={title}>
         <thead><tr>{headers.map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
         <tbody>{children}</tbody>
@@ -126,6 +138,18 @@ function Adf({ result }: { result: AdfResult }) {
       title={`ADF 单位根检验 · ${specLabel(result)}`}
       headers={["序列", ...testHeaders, "滞后", "有效 nObs", "5% 判定"]}
       footnote="判定与星号（*** 1%、** 5%、* 10%）严格按未舍入统计量与对应左尾临界值比较（stat < crit），近似 p 值仅供参考。nObs 为剔除滞后后的回归有效样本数。"
+      wide
+      summaryStrip={
+        <div className="wb-decision-strip tabular-nums" aria-label="ADF 5% 判定摘要">
+          {[level, diff].map((test, i) => (
+            <div key={i} className="wb-decision-chip" data-pass={test.reject5pct}>
+              <span>{i ? "一阶差分" : "原序列"}</span>
+              <strong>{test.reject5pct ? "拒绝" : "不拒绝"}</strong>
+              <small>t = {number(test.statistic)}{test.stars} vs {number(test.criticalValues["5%"])}</small>
+            </div>
+          ))}
+        </div>
+      }
     >
       {[level, diff].map((test, i) => <tr key={i} data-disagreement={test.disagreement}>
         <th scope="row">
@@ -143,6 +167,22 @@ function Adf({ result }: { result: AdfResult }) {
         title="多设定并排对照（一阶差分行与综合判定）"
         headers={["回归与选阶", "原序列期数", "差分滞后", "估计 nObs", "差分统计量", "5% 临界值", "近似 p 值", "差分 5% 判定", "判定结论"]}
         footnote={result.selectionNote}
+        wide
+        summaryStrip={
+          <div className="wb-decision-strip tabular-nums" aria-label="多设定对照判定摘要">
+            {comparisons.map(item => (
+              <div
+                key={`chip-${item.regression}-${item.autolag}-${item.lag ?? "auto"}`}
+                className="wb-decision-chip"
+                data-pass={item.integrationOrder === "I(1)" || item.integrationOrder === "I(0)"}
+              >
+                <span>{specLabel(item)}</span>
+                <strong>{item.orderLabel}</strong>
+                <small>差分 {item.diff.reject5pct ? "拒绝" : "不拒绝"} · t = {number(item.diff.statistic)}{item.diff.stars}</small>
+              </div>
+            ))}
+          </div>
+        }
       >
         {comparisons.map((item, idx) => {
           const isCurrent = idx === 0;
@@ -258,10 +298,22 @@ function Garch({ result, periods, pct }: { result: GarchResult; periods: number;
   </>;
 }
 
-function Joint({ result, y, x }: { result: CointVarResult; y: string; x: string }) {
+function Joint({
+  result, y, x, busy = false, onReturnAdf, onRunExploratoryVar,
+}: {
+  result: CointVarResult;
+  y: string;
+  x: string;
+  busy?: boolean;
+  onReturnAdf?: (column?: string) => void;
+  onRunExploratoryVar?: () => void;
+}) {
   const [impulse, setImpulse] = useState(0);
   const [response, setResponse] = useState(1);
-  const { coint, columns, lag, integrationEvidence, cointegrationPrerequisiteMet, cointegrationWarning, varTransform } = result;
+  const {
+    coint, columns, lag, integrationEvidence, cointegrationPrerequisiteMet, cointegrationWarning,
+    varTransform, varPaused, exploratory, autoGate, uncertainVariables, irf,
+  } = result;
   const options = columns.map((key, i) => <option key={key} value={i}>{key}</option>);
   const evidenceOrder = [y, x, ...columns.filter(col => col !== y && col !== x)];
 
@@ -270,6 +322,24 @@ function Joint({ result, y, x }: { result: CointVarResult; y: string; x: string 
       title="前置步骤 1 · 各变量单整阶数证据（按 5% 临界值）"
       headers={["变量", "角色", "原序列 t", "原序列 5% 临界", "一阶差分 t", "差分 5% 临界", "单整判定", "协整前提"]}
       footnote={`ADF 设定为 ${specLabel(integrationEvidence[y])}，按未舍入统计量与对应左尾临界值判断（*** 1%、** 5%、* 10%）。标准 Engle–Granger 协整检验要求 Y 与 X 均为 I(1)。`}
+      wide
+      summaryStrip={
+        <div className="wb-decision-strip tabular-nums" aria-label="各变量单整与协整前提摘要">
+          {evidenceOrder.map(col => {
+            const ev = integrationEvidence[col];
+            if (!ev) return null;
+            const isPair = col === y || col === x;
+            const ok = ev.integrationOrder === "I(1)";
+            return (
+              <div key={`chip-${col}`} className="wb-decision-chip" data-pass={isPair ? ok : undefined}>
+                <span>{col}</span>
+                <strong>{ev.orderLabel}</strong>
+                <small>{isPair ? (ok ? "满足协整前提" : "未满足前提") : "仅用于 VAR"}</small>
+              </div>
+            );
+          })}
+        </div>
+      }
     >
       {evidenceOrder.map(col => {
         const ev = integrationEvidence[col];
@@ -321,6 +391,16 @@ function Joint({ result, y, x }: { result: CointVarResult; y: string; x: string 
             title="Engle–Granger 两步协整检验"
             headers={["回归", ...testHeaders, "5% 判定"]}
             footnote="判定与星号严格依据未舍入 Engle–Granger 统计量与左尾临界值比较，近似 p 值仅供参考。"
+            wide
+            summaryStrip={
+              <div className="wb-decision-strip tabular-nums" aria-label="协整检验判定摘要">
+                <div className="wb-decision-chip" data-pass={coint.reject5pct}>
+                  <span>{y} 对 {x}</span>
+                  <strong>{coint.reject5pct ? "拒绝无协整" : "不能拒绝"}</strong>
+                  <small>t = {number(coint.statistic)}{coint.stars} vs {number(coint.criticalValues["5%"])}</small>
+                </div>
+              </div>
+            }
           >
             <tr>
               <th scope="row">{y} 对 {x}</th>
@@ -346,9 +426,23 @@ function Joint({ result, y, x }: { result: CointVarResult; y: string; x: string 
     <section className="wb-transform-card tabular-nums" aria-label="VAR 输入变换与冲击说明">
       <div className="wb-callout-head">
         <Layers size={16} strokeWidth={1.65} />
-        <strong>VAR({lag}) 输入变换与识别假设</strong>
+        <strong>
+          {varPaused
+            ? "VAR 自动推断已暂停 · 输入序列诊断与冲击排序"
+            : `VAR(${lag}) 输入变换、稳定性与识别假设${exploratory ? "（探索模式）" : ""}`}
+        </strong>
       </div>
       <dl className="wb-transform-dl">
+        <div>
+          <dt>① 输入序列单位根诊断</dt>
+          <dd data-pass={uncertainVariables.length === 0}>
+            {uncertainVariables.length > 0
+              ? `${uncertainVariables.join("、")} 单整阶数未定（自动推断暂停）`
+              : autoGate === "review_transform"
+                ? "I(0) 与 I(1) 混合阶数（建议复核各列变换）"
+                : "全部变量已完成阶数判定"}
+          </dd>
+        </div>
         <div>
           <dt>请求 / 实际变换</dt>
           <dd>
@@ -358,8 +452,10 @@ function Joint({ result, y, x }: { result: CointVarResult; y: string; x: string 
           </dd>
         </div>
         <div>
-          <dt>稳定性检验</dt>
-          <dd data-pass={result.stable}>{result.stable ? "通过特征根单位圆检查" : "未通过稳定性检查"}</dd>
+          <dt>② 拟合后稳定性检验</dt>
+          <dd data-pass={result.stable ?? undefined}>
+            {varPaused ? "尚未拟合 VAR（等待确认）" : result.stable ? "通过特征根单位圆检查（不替代输入单位根检验）" : "未通过稳定性检查"}
+          </dd>
         </div>
         <div>
           <dt>原值连续区间</dt>
@@ -370,27 +466,73 @@ function Joint({ result, y, x }: { result: CointVarResult; y: string; x: string 
           <dd>{varTransform.inputInterval.start} 至 {varTransform.inputInterval.end}（{varTransform.inputInterval.count} 期）</dd>
         </div>
         <div className="meta-wide">
-          <dt>Cholesky 冲击排序</dt>
+          <dt>③ Cholesky 冲击排序（识别假设）</dt>
           <dd>{varTransform.shockOrder.join(" → ")}</dd>
         </div>
       </dl>
       <p className="wb-transform-note">
-        {varTransform.requested === "auto" && "仅当所有 VAR 变量的原序列在 5% 水平下均拒绝单位根时使用水平值，否则对所有变量作一阶差分。"}
+        {varTransform.requested === "auto" && "仅当所有 VAR 变量的原序列在 5% 水平下均拒绝单位根时使用水平值；存在单整阶数未定变量时自动模式默认暂停。"}
         {varTransform.interpretation}
       </p>
       {varTransform.warning && <p className="wb-transform-warn">{varTransform.warning}</p>}
     </section>
 
-    <div className="wb-heading">
-      <h3>正交脉冲响应 · IRF</h3>
-      <div className="wb-path">
-        <label>冲击变量<select value={impulse} onChange={e => setImpulse(Number(e.target.value))}>{options}</select></label>
-        <ArrowRight size={16} strokeWidth={1.65} />
-        <label>响应变量<select value={response} onChange={e => setResponse(Number(e.target.value))}>{options}</select></label>
-      </div>
-    </div>
-    <Plot title={columns[impulse] + " → " + columns[response]} option={irfOptions(result, impulse, response)} large />
-    <p className="lab-note">横轴为冲击当期至第 12 期。阴影为 95% 渐近置信带。{varTransform.interpretation}</p>
+    {varPaused ? (
+      <aside className="wb-callout-warn wb-var-gate" role="alert">
+        <div className="wb-callout-head">
+          <AlertTriangle size={16} strokeWidth={1.65} />
+          <strong>自动 VAR 推断已暂停：存在单整阶数未定变量（{uncertainVariables.join("、")}）</strong>
+        </div>
+        <p>
+          当前设定（{specLabel(integrationEvidence[uncertainVariables[0] ?? y])}）下，
+          {uncertainVariables.map(col => {
+            const ev = integrationEvidence[col];
+            return `${col}（原序列 t = ${number(ev.level.statistic)} vs 5% 临界 ${number(ev.level.criticalValues["5%"])}；一阶差分 t = ${number(ev.diff.statistic)} vs 5% 临界 ${number(ev.diff.criticalValues["5%"])}，近似 p ${probSign(ev.diff.pValue)}）`;
+          }).join("；")}
+          判为单整阶数未定。为避免将拟合后特征根稳定误读为输入序列平稳，系统默认不展示脉冲响应（IRF）与 95% 置信区间，且不声称协整成立。
+        </p>
+        <div className="wb-issue-actions">
+          {onReturnAdf && (
+            <button type="button" className="data-link" disabled={busy} onClick={() => onReturnAdf(uncertainVariables[0])}>
+              <ArrowLeft size={14} strokeWidth={1.65} />返回 ADF 调整设定
+            </button>
+          )}
+          {onRunExploratoryVar && (
+            <button type="button" className="data-link" disabled={busy} onClick={onRunExploratoryVar}>
+              <Play size={14} strokeWidth={1.65} />继续运行探索性 VAR（仅作描述）
+            </button>
+          )}
+        </div>
+      </aside>
+    ) : irf ? (
+      <>
+        {exploratory && (
+          <aside className="wb-callout-warn wb-exploratory-warn" role="alert">
+            <div className="wb-callout-head">
+              <AlertTriangle size={16} strokeWidth={1.65} />
+              <strong>探索性 VAR 模式（仅作描述 · 非正式统计推断）</strong>
+            </div>
+            <p>
+              已由用户显式确认在存在单整阶数未定变量（{uncertainVariables.join("、")}）的条件下继续估计 VAR({lag})。
+              拟合后特征根稳定检查不代表输入序列已通过单位根检验，亦不能声称协整或因果关系成立。
+            </p>
+          </aside>
+        )}
+        <div className="wb-heading">
+          <h3>正交脉冲响应 · IRF{exploratory ? "（探索模式）" : ""}</h3>
+          <div className="wb-path">
+            <label>冲击变量<select value={impulse} onChange={e => setImpulse(Number(e.target.value))}>{options}</select></label>
+            <ArrowRight size={16} strokeWidth={1.65} />
+            <label>响应变量<select value={response} onChange={e => setResponse(Number(e.target.value))}>{options}</select></label>
+          </div>
+        </div>
+        <Plot title={columns[impulse] + " → " + columns[response]} option={irfOptions(result as CointVarResult & { irf: NonNullable<CointVarResult["irf"]> }, impulse, response)} large />
+        <p className="lab-note">
+          横轴为冲击当期至第 12 期。阴影为 95% 渐近置信带。{varTransform.interpretation}
+          {exploratory && " 当前处于探索性模式，结果仅供描述性参考。"}
+        </p>
+      </>
+    ) : null}
   </>;
 }
 
@@ -490,7 +632,15 @@ function Code({ request }: { request: ModelRequest }) {
   </details>;
 }
 
-export function Results({ request, result }: { request: ModelRequest; result: ModelResult }) {
+export function Results({
+  request, result, busy = false, onReturnAdf, onRunExploratoryVar,
+}: {
+  request: ModelRequest;
+  result: ModelResult;
+  busy?: boolean;
+  onReturnAdf?: (column?: string) => void;
+  onRunExploratoryVar?: () => void;
+}) {
   if (result.kind === "segmented-diff") {
     return <SegmentedDiffView result={result} request={request} />;
   }
@@ -501,8 +651,16 @@ export function Results({ request, result }: { request: ModelRequest; result: Mo
     {result.task === "arima" && <Arima result={result} />}
     {result.task === "garch" && request.task === "garch" &&
       <Garch result={result} periods={request.payload.periodsPerYear} pct={request.payload.transform === "pct_return"} />}
-    {result.task === "coint_var" && request.task === "coint_var" &&
-      <Joint result={result} y={request.payload.y} x={request.payload.x} />}
+    {result.task === "coint_var" && request.task === "coint_var" && (
+      <Joint
+        result={result}
+        y={request.payload.y}
+        x={request.payload.x}
+        busy={busy}
+        onReturnAdf={onReturnAdf}
+        onRunExploratoryVar={onRunExploratoryVar}
+      />
+    )}
     <MetadataDrawer
       metadata={result.metadata ?? result.sourceMetadata}
       summary="展开本次建模口径、参数、区间与数据来源"

@@ -1,0 +1,128 @@
+{
+  "snapshot_id": "hub-v2-20261229",
+  "scope": "review_fixtures_only",
+  "public_release": "not_assessed",
+  "us": {
+    "provider": "U.S. Department of the Treasury",
+    "dataset": "Daily Treasury Par Yield Curve Rates",
+    "source_type": "official",
+    "series": [
+      "BC_2YEAR",
+      "BC_10YEAR"
+    ],
+    "period": "2023-01 / 2025-12",
+    "method": "same-date spread in bp, monthly last valid pair and arithmetic mean of daily spreads",
+    "units": {
+      "*_pct": "percent",
+      "*_bp": "basis_points",
+      "valid_pairs": "count"
+    },
+    "daily_count": 749,
+    "monthly_count": 36,
+    "sources": [
+      {
+        "url": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value=2023",
+        "local_saved_utc": "2026-12-29T08:36:25Z",
+        "sha256_source_bytes": "51247a31172f9b0e9b33d81d270f148b97b58b6e935a4ecf31991ed9e017eed8",
+        "first": "2023-01-03",
+        "last": "2023-12-29",
+        "count": 250,
+        "feed_updated": "2026-11-24T08:56:24Z",
+        "periods": [
+          "2023-01",
+          "2023-02",
+          "2023-03",
+          "2023-04",
+          "2023-05",
+          "2023-06",
+          "2023-07",
+          "2023-08",
+          "2023-09",
+          "2023-10",
+          "2023-11",
+          "2023-12"
+        ]
+      },
+      {
+        "url": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value=2024",
+        "local_saved_utc": "2026-12-29T08:36:28Z",
+        "sha256_source_bytes": "f83cea1dd355da1d341bb8d939479e4e3cfe7720b043b4b8d2e80b230819dc3a",
+        "first": "2024-01-02",
+        "last": "2024-12-31",
+        "count": 250,
+        "feed_updated": "2026-11-24T08:56:10Z",
+        "periods": [
+          "2024-01",
+          "2024-02",
+          "2024-03",
+          "2024-04",
+          "2024-05",
+          "2024-06",
+          "2024-07",
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12"
+        ]
+      },
+      {
+        "url": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value=2025",
+        "local_saved_utc": "2026-12-29T08:36:30Z",
+        "sha256_source_bytes": "cc5379ee3ddf6f0abc6af82804a67a1d0a85f9b9b5c2fcc9d6755615c2e56972",
+        "first": "2025-01-02",
+        "last": "2025-12-31",
+        "count": 249,
+        "feed_updated": "2026-11-24T08:56:22Z",
+        "periods": [
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-06",
+          "2025-07",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12"
+        ]
+      }
+    ],
+    "month_crosscheck": {
+      "url": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month=202512",
+      "local_saved_utc": "2026-12-29T08:35:11Z",
+      "sha256_source_bytes": "7278fc9dee62d97180b263de7d9cf867b5a5e8786997c6af60694f7744fc71bc",
+      "first": "2025-12-01",
+      "last": "2025-12-31",
+      "count": 22,
+      "feed_updated": "2026-11-24T08:56:22Z"
+    },
+    "point_in_time": "unverified",
+    "point_in_time_note": "unverified; feed updated field is not a release timestamp"
+  },
+  "cn": {
+    "provider": "中国人民银行",
+    "source_type": "official values, manually checked with source and dated reporting evidence",
+    "series": [
+      "cn_m1_yoy",
+      "cn_m2_yoy"
+    ],
+    "frequency": "monthly, noncontinuous test cases",
+    "as_of_precision": "Asia/Shanghai end of day; not intraday",
+    "units": {
+      "value_pct": "percent"
+    },
+    "rows": 7
+  },
+  "file_sha256": {
+    "cn_vintages.csv": "b41fd9382608599cf63b7a55760eb66dd0caaa7fc21f5e235a8cae443f4c0b03",
+    "us/ust_coverage.csv": "3d5246926c5aec063122b10d2cdb147306d7750e462b09b9cb30070575c60fa3",
+    "us/ust_daily.csv": "5b841fb8cd9a3820376969a26b3c57dfe9238799aa468e690c3ab32e609edf02",
+    "us/ust_monthly.csv": "c2008f0ff26101227eba4f1233a11b625b7ebabb7d4c2a7e7e6a77f16f721603"
+  },
+  "content_hash": "2ce1689c18e632662de6caf6e60f7e84ec98777413663a72acce2f18a44c180a",
+  "parser_version": "macro-official-v1",
+  "validated_at": "2026-12-29T08:55:03Z"
+}

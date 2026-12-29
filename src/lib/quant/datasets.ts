@@ -1,5 +1,8 @@
-import { computeDerivedSpread, parseMacroCsv, selectDataset, type MacroDataset, type MacroRow } from "./csv";
-import { normalizeMetadata, withSample, type MetricMetadata, type SpreadDefinition } from "./metadata";
+import { computeSeriesStats, parseMacroCsv, selectDataset, type MacroDataset, type MacroRow } from "./csv";
+import {
+  asUpload, derivedId, normalizeMetadata, spreadSeries, verifySpreadPython, withSample,
+  type MetricMetadata, type SourceKind, type SpreadDefinition,
+} from "./metadata";
 
 export type MacroColumn = {
   key: string;
@@ -11,6 +14,8 @@ export type MacroColumn = {
 };
 
 export type DatasetMeta = {
+  sourceKind?: SourceKind;
+  claimedSource?: string;
   id: string;
   name: string;
   frequency: "monthly" | "quarterly" | "custom";
@@ -183,6 +188,7 @@ export function describeUpload(name: string, data: MacroDataset): DatasetMeta {
   const alternative = matching?.alternativeSpread;
   return {
     id: "upload", name, frequency: "custom", path: "", dateColumn: data.dateColumn, columns,
+    sourceKind: "upload", claimedSource: data.metadata && asUpload(data.metadata).claimedSource,
     description: "仅在本机浏览器中解析。",
     defaultSeries: matching?.defaultSeries ?? data.columns.slice(0, 2),
     defaultSpread: pair,
@@ -203,21 +209,31 @@ const scenarioAssumptions: Record<string, string> = {
 
 export function spreadDefinition(a: MacroColumn, b: MacroColumn, convert = false): SpreadDefinition {
   const bothPercent = a.unit === "%" && b.unit === "%";
-  const multiplier = convert || bothPercent ? 100 : 1;
-  const unit = multiplier === 100 ? "bp" : a.unit && a.unit === b.unit ? a.unit : "原值";
+  const growth = [a, b].every(c => /^(?:cn_)?m[12]_yoy$/.test(c.key));
+  const market = (key: string) => {
+    if (/^(us_|ust_|fed_)/.test(key)) return "us";
+    if (/^(cn_|dr007|lpr_)/.test(key)) return "cn";
+    if (/^ecb_/.test(key)) return "eu";
+    if (/^boj_/.test(key)) return "jp";
+  };
+  const cross = a.isRate && b.isRate && market(a.key) && market(b.key) && market(a.key) !== market(b.key);
+  const title = growth ? "增速差与负值区间" : cross ? `跨国利差 · ${a.label} − ${b.label}` : "利差与倒挂区间";
+  const multiplier = (convert && a.unit !== "bp" && b.unit !== "bp") || (bothPercent && !growth) ? 100 : 1;
+  const unit = multiplier === 100 ? "bp" : growth ? "个百分点" : a.unit && a.unit === b.unit ? a.unit : "原值";
   const assumption = convert && !bothPercent ? "按用户指定将两列视为百分数，" : "";
   return {
-    left: a.key, right: b.key, multiplier, unit, sample: null,
+    left: a.key, right: b.key, multiplier, unit, title, sample: null,
     transformation: assumption + "(" + a.key + " − " + b.key + ") × " + multiplier + "，仅使用同一期成对有效观测",
   };
 }
 
 export function annotateDataset(data: MacroDataset, meta: DatasetMeta): MacroDataset {
-  const upload = meta.frequency === "custom";
+  const upload = meta.frequency === "custom" || meta.id === "upload" || data.metadata?.sourceKind === "upload";
   const units = Object.fromEntries(meta.columns.map(c => [c.key, c.unit]));
-  const metadata: MetricMetadata = data.metadata ?? {
+  const metadata: MetricMetadata = data.metadata ? (upload ? asUpload(data.metadata) : data.metadata) : {
     kind: upload ? "upload" : "simulation",
-    label: upload ? "本地 CSV" : "教学模拟 · " + meta.name,
+    sourceKind: upload ? "upload" : "simulation",
+    label: upload ? "用户导入" : "教学模拟 · " + meta.name,
     source: upload ? meta.name : meta.path,
     version: upload ? "本地文件，版本未提供" : "84ed514",
     parameters: { frequency: data.audit.frequency ?? "unknown", dataset: meta.id },
@@ -227,36 +243,40 @@ export function annotateDataset(data: MacroDataset, meta: DatasetMeta): MacroDat
       : scenarioAssumptions[meta.id] + " 教学模拟，不代表历史观测。",
   };
   const [a, b] = (meta.defaultSpread ?? []).map(key => meta.columns.find(c => c.key === key));
-  const spread = a && b ? spreadDefinition(a, b, metadata.spread?.multiplier === 100) : undefined;
-  return selectDataset({ ...data, metadata: { ...metadata, units, spread } }, data.rows);
+  const spread = a && b ? metadata.spread?.left === a.key && metadata.spread.right === b.key
+    ? metadata.spread : spreadDefinition(a, b) : undefined;
+  return selectDataset({ ...data, metadata: {
+    ...metadata, units, spread, formulaId: spread && derivedId(spread.left, spread.right),
+    inputVersions: metadata.inputVersions ?? (spread && [metadata.version, metadata.version]),
+  } }, data.rows);
 }
 
 export function dashboardSpread(rows: readonly MacroRow[], definition: SpreadDefinition, metadata?: MetricMetadata) {
-  const { left, right, multiplier } = definition;
-  const result = computeDerivedSpread(rows.map(r => r.values[left]), rows.map(r => r.values[right]), multiplier);
-  const context = metadata && withSample({ ...metadata, spread: definition }, rows);
-  return { ...result, metadata: context };
+  const values = spreadSeries(rows, definition, metadata);
+  const { count, latest, mean, min, max } = computeSeriesStats(values);
+  const negativeRatio = count ? values.filter(v => v !== null && v < 0).length / count : null;
+  const context = metadata && withSample({
+    ...metadata, spread: definition, formulaId: derivedId(definition.left, definition.right),
+  }, rows);
+  return { values, latest, mean, min, max, negativeRatio, metadata: context };
 }
 
 export function spreadReproductionCode(data: MacroDataset): string {
   const { rows, metadata } = selectDataset(data, data.rows);
   if (!metadata?.spread) throw new Error("请先选择两个指标。");
-  const { left, right } = metadata.spread;
-  const pairs = rows.map(r => [r.date, r.values[left], r.values[right]]);
-  const encoded = JSON.stringify(JSON.stringify({ metadata: normalizeMetadata(metadata), pairs }));
+  const { left, right, columnId } = metadata.spread;
+  const encoded = JSON.stringify(JSON.stringify({
+    metadata: normalizeMetadata(metadata), dates: rows.map(r => r.date),
+    spreadInputs: rows.map(r => [r.values[left], r.values[right]]),
+    columns: columnId ? [columnId] : [], values: columnId && rows.map(r => [r.values[columnId]]),
+  }));
   return `import json
 import math
 source = json.loads(${encoded})
 metadata = source["metadata"]
-formula = metadata["spread"]
-
-def spread(a, b):
-    if a is None or b is None:
-        return None
-    value = (float(a) - float(b)) * formula["multiplier"]
-    return value if math.isfinite(value) else None
-
-values = [(date, spread(a, b)) for date, a, b in source["pairs"]]
+${verifySpreadPython}
+verify_spread(source)
+values = list(zip(source["dates"], spread_values(metadata, source["dates"], source["spreadInputs"])))
 latest = next((value for _, value in reversed(values) if value is not None), None)
 print(json.dumps(dict(metadata=metadata, values=values, latest=latest), ensure_ascii=False, allow_nan=False))`;
 }

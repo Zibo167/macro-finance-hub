@@ -126,7 +126,7 @@ describe("工作台选列、连续区间与模型联动", () => {
     expect(ui.textContent).toContain("仅 25 期，至少需要 27 期连续观测");
   });
 
-  it("工作台重导入保留看板教学口径，重复月份被拒且不替换上次有效数据", async () => {
+  it("工作台重导入标注用户导入，重复月份被拒且不替换上次有效数据", async () => {
     const datasets = macroDatasets.map(meta => annotateDataset(
       parseMacroCsv(readFileSync(join("public", meta.path), "utf8")), meta));
     const ui = await mount(createElement(Workbench, { datasets }));
@@ -138,7 +138,7 @@ describe("工作台选列、连续区间与模型联动", () => {
     await upload("dashboard.csv", serializeDatasetToCsv(datasets[0]));
     const source = ui.querySelector<HTMLSelectElement>(".wb-source select")!;
     expect(source.selectedOptions[0].textContent).toContain("dashboard.csv");
-    expect(ui.querySelector(".wb-source [role=status]")?.textContent).toContain("教学模拟 · 月度");
+    expect(ui.querySelector(".wb-source [role=status]")?.textContent).toContain("用户导入 · 月度");
     await upload("duplicate.csv", sample("duplicate"));
     expect(ui.querySelector("[role=alert]")?.textContent).toMatch(/重复日期.*2022-02.*106\.65.*102\.4/);
     expect(source.selectedOptions[0].textContent).toContain("dashboard.csv");

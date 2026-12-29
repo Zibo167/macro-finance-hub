@@ -92,6 +92,14 @@ function periodLabel(ordinal: number, frequency: TimeFrequency) {
   return year + "-" + (frequency === "quarterly" ? "Q" + position : twoDigits(position));
 }
 
+export function missingMonthsBetween(previous: string, current: string) {
+  const first = periodBounds(previous).ordinal + 1;
+  const last = periodBounds(current).ordinal - 1;
+  return first <= last ? {
+    count: last - first + 1, start: periodLabel(first, "monthly"), end: periodLabel(last, "monthly"),
+  } : null;
+}
+
 type IndexedRow = { row: MacroRow; ordinal: number; frequency: TimeFrequency };
 
 function summarize(entries: IndexedRow[]): IndexSummary {

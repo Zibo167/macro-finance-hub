@@ -28,7 +28,7 @@ const cases = [
   ["fed_balance_sheet_liquidity_monthly", 2015, 132,
     "fed_assets_tn,reserves_tn,on_rrp_tn,tga_tn,net_liquidity_tn,sofr,hy_oas_bps,sp500", "+0.687", "万亿美元"],
   ["china_credit_macro_monthly", 2016, 120,
-    "m1_yoy,m2_yoy,tsf_yoy,dr007,lpr_1y,cn_10y,pmi_mfg,ppi_yoy", "−355.0", "bp"],
+    "m1_yoy,m2_yoy,tsf_yoy,dr007,lpr_1y,cn_10y,pmi_mfg,ppi_yoy", "−3.55", "个百分点"],
   ["fx_carry_volatility_monthly", 2015, 132,
     "usdjpy,audusd,usdmxn,eurusd,us_jp_2y_spread,us_mx_2y_spread,fx_vol_index,carry_excess_ret", "+614.0", "bp"],
 ] as const;
@@ -90,7 +90,12 @@ describe("宏观数据资产", () => {
     expect(describeUpload(id, data)).toMatchObject({
       columns: meta.columns, defaultSeries: meta.defaultSeries, defaultSpread: meta.defaultSpread,
     });
-    expect(parseMacroCsv(serializeDatasetToCsv(data))).toEqual(data);
+    expect(parseMacroCsv(serializeDatasetToCsv(data))).toEqual({
+      ...data, sourceKind: "upload", metadata: {
+        ...data.metadata, sourceKind: "upload", kind: "upload", label: "用户导入",
+        claimedSource: meta.path, claimedKind: "simulation",
+      },
+    });
     for (const years of [1, 3, 5]) {
       const start = recentStartDate(data.rows, years);
       const rows = filterRowsByDateRange(data, start);

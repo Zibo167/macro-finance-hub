@@ -243,10 +243,10 @@ export const steadyPolicy = Object.freeze({
 } satisfies CentralBankPolicyInput);
 
 export const policyPresets = [
-  ["基准稳健", steadyPolicy],
-  ["激进加息抗通胀", { ...steadyPolicy, policyRate: 0.065, inflationExpectation: 0.03, outputGap: 0.01 }],
-  ["全面降准稳增长", { ...steadyPolicy, demandReserveRatio: 0.095 }],
-  ["滞胀冲击", { ...steadyPolicy, policyRate: 0.045, inflationExpectation: 0.06, outputGap: -0.035 }],
+  ["基准稳健", steadyPolicy, "steady"],
+  ["激进加息抗通胀", { ...steadyPolicy, policyRate: 0.065, inflationExpectation: 0.03, outputGap: 0.01 }, "hike"],
+  ["全面降准稳增长", { ...steadyPolicy, demandReserveRatio: 0.095 }, "rrr-cut"],
+  ["滞胀冲击", { ...steadyPolicy, policyRate: 0.045, inflationExpectation: 0.06, outputGap: -0.035 }, "stagflation"],
 ] as const;
 
 export function classifyCurveSlope(spreadBps: number) {
@@ -303,7 +303,7 @@ export function calculateScenarioCurve(
   return {
     params, curve: points, spread10Y2Y, spreadBps, curveShape: classifyCurveSlope(spreadBps),
     metadata: {
-      ...scenario, parameters,
+      ...scenario, sourceKind: scenario.kind, parameters,
       version: "nelson-siegel-v1", sample: null, observationDate: null,
       units: { ...units, tau: "年", yield: "小数", forward: "小数", spread10Y2Y: "小数", spreadBps: "bp" },
       transformation: "Nelson–Siegel 连续复利零息即期利率，10Y−2Y = (y(10) − y(2)) × 10000 bp，先相减再舍入。",

@@ -1,8 +1,12 @@
-import { memo, useMemo, useState } from "react";
-import { Activity, ChartNoAxesCombined, GitFork, LoaderCircle, Play, Scissors, Split, TrendingUp } from "lucide-react";
-import type { ModelRequest, ModelResult, Settings, Task } from "@/lib/pyodide/types";
+import { memo, useEffect, useMemo, useState } from "react";
+import {
+  Activity, ArrowLeft, ChartNoAxesCombined, GitFork, LoaderCircle, Play, RotateCcw, Scissors, Split,
+  TrendingUp, TriangleAlert,
+} from "lucide-react";
+import { ModelRunError } from "@/lib/pyodide/client";
+import type { ModelIssue, ModelRequest, ModelResult, Settings, Task } from "@/lib/pyodide/types";
 import { modelData } from "@/lib/pyodide/modelData";
-import { computeSeriesStats, periodStart } from "@/lib/quant/csv";
+import { periodStart } from "@/lib/quant/csv";
 import { prepareTimeSeries, type GapStrategy } from "@/lib/quant/timeIndex";
 import { seriesOptions, seriesColor } from "@/components/charts/macroOptions";
 import { EChartsClient } from "@/components/charts/EChartsClient";
@@ -22,8 +26,10 @@ const tasks = {
 };
 
 type Report = { request: ModelRequest; result: ModelResult };
+type SamplePreview = ReturnType<typeof modelData>;
 const taskKeys = Object.keys(tasks) as Task[];
 const periods = [1, 4, 12, 52, 252, 365];
+const transformLabels = { level: "原值", diff: "一阶差分", pct_return: "对数收益率 × 100" } as const;
 
 function annualPeriods({ data, meta }: Source) {
   if (meta.frequency !== "custom") return meta.frequency === "monthly" ? 12 : 4;
@@ -43,21 +49,106 @@ function Field<T extends string | number>({ label, value, options, change, names
   </label>;
 }
 
-const Preview = memo(function Preview({ source, columns }: { source: Source; columns: string[] }) {
+function formatMetric(value: number | null, digits: number, unit: string) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return value.toFixed(digits) + unit;
+}
+
+function IssueCard({
+  issue, onReturnAdf, onResetEngine,
+}: {
+  issue: ModelIssue;
+  onReturnAdf: () => void;
+  onResetEngine?: () => void;
+}) {
+  const adfEvidence = issue.diagnosticDetails.adfEvidence;
+  return (
+    <aside className="wb-issue-card" data-kind={issue.kind} role="alert">
+      <div className="wb-issue-head">
+        <TriangleAlert size={16} strokeWidth={1.65} />
+        <strong>{issue.headline}</strong>
+      </div>
+      <p>{issue.guidance}</p>
+      <div className="wb-issue-actions">
+        {issue.suggestedAction === "return_adf" && (
+          <button type="button" className="data-link" onClick={onReturnAdf}>
+            <ArrowLeft size={14} strokeWidth={1.65} />返回 ADF 调整设定
+          </button>
+        )}
+        {issue.suggestedAction === "reset_engine" && onResetEngine && (
+          <button type="button" className="data-link" onClick={onResetEngine}>
+            <RotateCcw size={14} strokeWidth={1.65} />重置引擎
+          </button>
+        )}
+      </div>
+      <details className="wb-issue-details">
+        <summary>查看诊断</summary>
+        <div className="wb-issue-diag-body">
+          {adfEvidence && (
+            <div className="wb-issue-adf tabular-nums">
+              <p>
+                <strong>当前 ADF 判定：</strong>{adfEvidence.orderLabel}（{adfEvidence.regression} +{" "}
+                {adfEvidence.autolag === "fixed" ? `固定 ${adfEvidence.lag ?? 0} 阶` : adfEvidence.autolag}，
+                样本 {adfEvidence.sampleSize} 期）
+              </p>
+              <p>
+                原序列 t = {adfEvidence.level.statistic.toFixed(4)}，5% 临界值 {adfEvidence.level.criticalValues["5%"].toFixed(4)}，
+                近似 p = {adfEvidence.level.pValue.toFixed(4)}（滞后 {adfEvidence.level.usedLag}，nObs = {adfEvidence.level.nObs}）；
+                一阶差分 t = {adfEvidence.diff.statistic.toFixed(4)}，5% 临界值 {adfEvidence.diff.criticalValues["5%"].toFixed(4)}，
+                近似 p = {adfEvidence.diff.pValue.toFixed(4)}（滞后 {adfEvidence.diff.usedLag}，nObs = {adfEvidence.diff.nObs}）。
+              </p>
+              {adfEvidence.diff.explanation && <p>{adfEvidence.diff.explanation}</p>}
+              {adfEvidence.level.explanation && <p>{adfEvidence.level.explanation}</p>}
+            </div>
+          )}
+          {issue.diagnosticDetails.raw && <pre tabIndex={0}>{issue.diagnosticDetails.raw}</pre>}
+        </div>
+      </details>
+    </aside>
+  );
+}
+
+const Preview = memo(function Preview({
+  source, columns, sampleInfo, strategy,
+}: {
+  source: Source;
+  columns: string[];
+  sampleInfo: SamplePreview;
+  strategy?: GapStrategy;
+}) {
   const rows = source.data.rows;
   const selected = columns.map(key => source.meta.columns.find(c => c.key === key)!);
-  const stats = computeSeriesStats(rows.map(row => row.values[columns[0]]));
   const primary = selected[0];
+  const { rawStats, effectiveStats, segments, blockReason } = sampleInfo;
   const metadata = source.data.metadata;
   const watermark = metadata?.kind === "simulation"
     ? `${metadata.label}（非历史行情）`
     : metadata && metadata.kind !== "upload" ? metadata.label : `本地 CSV · ${source.meta.name}`;
-  function format(value: number | null) {
-    return value == null ? "—" : value.toFixed(primary.digits) + primary.unit;
-  }
+
+  const effectiveUnit = effectiveStats?.transform === "pct_return" ? "%" : primary.unit;
+  const formatRaw = (value: number | null) => formatMetric(value, primary.digits, primary.unit);
+  const formatEff = (value: number | null) => formatMetric(value, primary.digits, effectiveUnit);
+  const hasSeparateSample = strategy === "segmented-diff"
+    || !effectiveStats
+    || effectiveStats.count !== rawStats.count
+    || effectiveStats.start !== rawStats.start
+    || effectiveStats.end !== rawStats.end
+    || effectiveStats.transform !== "level";
+
   return <div className="lab-results">
     <section className="lab-chart wb-preview">
-      <div className="lab-row"><h2>样本概览</h2><span className="meta">原始观测值</span></div>
+      <div className="lab-row">
+        <h2>样本概览</h2>
+        <span className="meta">
+          {strategy === "longest-contiguous" && effectiveStats
+            ? `入模区间 ${effectiveStats.start} 至 ${effectiveStats.end}（${effectiveStats.count} 期）`
+            : strategy === "segmented-diff" && segments.length > 0
+              ? `分段差分 · ${segments.length} 段（不拼接估计）`
+              : effectiveStats && effectiveStats.transform !== "level"
+                ? `入模变换 · ${transformLabels[effectiveStats.transform]}`
+                : "原始观测值"}
+        </span>
+      </div>
       <div className="wb-key">{selected.map((column, i) => (
         <span key={column.key}><i style={{ background: seriesColor(i) }} />{column.label}
           {columns.length > 1 && (column.axis === "left" ? "（左轴）" : "（右轴）")}
@@ -68,11 +159,119 @@ const Preview = memo(function Preview({ source, columns }: { source: Source; col
       </div>
       <p className="lab-note">数据仅在本地处理。缩放图表不改变建模区间，建模前按所选变量检查日历连续性，不自动插值。</p>
     </section>
-    {columns.length === 1 && <dl className="wb-stats">
-      {[["有效观测", stats.count + " 期"], ["最近有效值", format(stats.latest)], ["样本均值", format(stats.mean)],
-        ["样本标准差", format(stats.stdDev)]].map(([label, value]) =>
-          <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-    </dl>}
+
+    {columns.length === 1 && (
+      <div className="wb-sample-cards">
+        {strategy === "segmented-diff" && segments.length > 0 ? (
+          <section className="wb-sample-panel" aria-label="分段差分样本统计">
+            <div className="wb-sample-head">
+              <h3>实际入模样本 · 分段相邻差分（不拼接估计）</h3>
+              <span className="meta">共 {segments.length} 段 · {segments.reduce((s, item) => s + item.stats.count, 0)} 个有效相邻差分</span>
+            </div>
+            <div className="wb-segment-grid">
+              {segments.map((seg, idx) => (
+                <div key={`${seg.interval.start}-${seg.interval.end}`} className="wb-segment-card">
+                  <strong>第 {idx + 1} 段 · 原值 {seg.interval.start} 至 {seg.interval.end}（{seg.interval.count} 期）</strong>
+                  <p>
+                    相邻差分：{seg.stats.count} 期（{seg.stats.start ?? "—"} 至 {seg.stats.end ?? "—"}） ·
+                    均值 {formatRaw(seg.stats.mean)} · 标准差 {formatRaw(seg.stats.stdDev)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : effectiveStats ? (
+          <section className="wb-sample-panel" aria-label="实际入模样本统计">
+            <div className="wb-sample-head">
+              <h3>{hasSeparateSample ? "实际入模样本" : "有效观测与入模样本"}</h3>
+              <span className="meta">
+                {effectiveStats.start} 至 {effectiveStats.end} · {transformLabels[effectiveStats.transform]}
+              </span>
+            </div>
+            <dl className="wb-stats">
+              {[
+                [hasSeparateSample ? "入模期数" : "有效观测", effectiveStats.count + " 期"],
+                ["最近有效值", formatEff(effectiveStats.latest)],
+                ["样本均值", formatEff(effectiveStats.mean)],
+                ["样本标准差", formatEff(effectiveStats.stdDev)],
+              ].map(([label, value]) => (
+                <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+              ))}
+            </dl>
+          </section>
+        ) : (
+          <section className="wb-sample-panel wb-sample-blocked" role="status" aria-label="入模样本待确认">
+            <div className="wb-sample-head">
+              <h3>实际入模样本 · 暂未就绪</h3>
+            </div>
+            <p className="lab-note">{blockReason ?? "请先处理样本断点或调整变量设定。"}</p>
+          </section>
+        )}
+
+        {hasSeparateSample && (
+          <section className="wb-sample-panel wb-sample-raw" aria-label="原始有效观测统计">
+            <div className="wb-sample-head">
+              <h3>原始有效观测（全区间非空对照）</h3>
+              <span className="meta">{rawStats.start ?? "—"} 至 {rawStats.end ?? "—"}</span>
+            </div>
+            <dl className="wb-stats wb-stats-muted">
+              {[
+                ["原始有效观测", rawStats.count + " 期"],
+                ["原始最近值", formatRaw(rawStats.latest)],
+                ["原始均值", formatRaw(rawStats.mean)],
+                ["原始标准差", formatRaw(rawStats.stdDev)],
+              ].map(([label, value]) => (
+                <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+              ))}
+            </dl>
+          </section>
+        )}
+      </div>
+    )}
+
+    {columns.length > 1 && (
+      <section className="wb-sample-panel" aria-label="多变量联合样本统计">
+        <div className="wb-sample-head">
+          <h3>{effectiveStats ? "多变量联合有效样本" : "原始联合非空对照"}</h3>
+          <span className="meta">
+            {effectiveStats
+              ? `入模 ${effectiveStats.count} 期（${effectiveStats.start} 至 ${effectiveStats.end}） · 原始联合 ${rawStats.count} 期`
+              : `原始联合 ${rawStats.count} 期（${rawStats.start ?? "—"} 至 ${rawStats.end ?? "—"}） · 入模样本待确认`}
+          </span>
+        </div>
+        {blockReason && <p className="lab-note">{blockReason}</p>}
+        <div className="wb-table" role="region" tabIndex={0} aria-label="多变量样本对照表">
+          <table className="tabular-nums">
+            <thead>
+              <tr>
+                <th scope="col">变量</th>
+                <th scope="col">入模期数</th>
+                <th scope="col">入模均值</th>
+                <th scope="col">入模标准差</th>
+                <th scope="col">原始期数</th>
+                <th scope="col">原始均值</th>
+              </tr>
+            </thead>
+            <tbody>
+              {selected.map(col => {
+                const eff = effectiveStats?.byColumn[col.key];
+                const raw = rawStats.byColumn[col.key];
+                return (
+                  <tr key={col.key}>
+                    <th scope="row">{col.label}</th>
+                    <td>{eff ? `${eff.count} 期` : "—"}</td>
+                    <td>{eff ? formatMetric(eff.mean, col.digits, col.unit) : "—"}</td>
+                    <td>{eff ? formatMetric(eff.stdDev, col.digits, col.unit) : "—"}</td>
+                    <td>{raw ? `${raw.count} 期` : "—"}</td>
+                    <td>{raw ? formatMetric(raw.mean, col.digits, col.unit) : "—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    )}
   </div>;
 });
 
@@ -84,12 +283,23 @@ function safePrepare(rows: Source["data"]["rows"], columns: string[], strategy?:
   }
 }
 
-export function ModelPanel({ source, run, busy, loading }: {
-  source: Source; run: (request: ModelRequest) => Promise<ModelResult>; busy: boolean; loading: boolean;
+export function ModelPanel({
+  source, run, busy, loading, requestedTask, onResetEngine,
+}: {
+  source: Source;
+  run: (request: ModelRequest) => Promise<ModelResult>;
+  busy: boolean;
+  loading: boolean;
+  requestedTask?: { task: Task; version: number } | null;
+  onResetEngine?: () => void;
 }) {
   const { data, meta } = source;
-  const [task, setTask] = useState<Task>("adf");
-  const [target, setTarget] = useState(meta.defaultSeries[0]);
+  const derivedCol = data.metadata?.spread?.columnId;
+  const defaultTarget = source.key === "dashboard" && derivedCol && data.columns.includes(derivedCol)
+    ? derivedCol
+    : meta.defaultSeries[0];
+  const [task, setTask] = useState<Task>(requestedTask?.task ?? "adf");
+  const [target, setTarget] = useState(defaultTarget);
   const [group, setGroup] = useState(() => ["us_10y", "cn_10y", "usdcny"].every(c => data.columns.includes(c))
     ? ["us_10y", "cn_10y", "usdcny"] : meta.defaultSeries.slice(0, 4));
   const [gapStrategy, setGapStrategy] = useState<GapStrategy | undefined>(undefined);
@@ -101,18 +311,34 @@ export function ModelPanel({ source, run, busy, loading }: {
   }));
   const { adf, arima, garch, coint_var: joint } = settings;
   const [reports, setReports] = useState<Partial<Record<Task, Report>>>({});
-  const [error, setError] = useState("");
+  const [runIssue, setRunIssue] = useState<ModelIssue | null>(null);
   const config = tasks[task];
   const report = reports[task];
   const multi = task === "coint_var";
   const activeColumns = useMemo(() => (multi ? group : [target]), [multi, group, target]);
   const columnLabels = useMemo(() => Object.fromEntries(meta.columns.map(c => [c.key, c.label])), [meta]);
 
-  const { payload: sample, audit } = useMemo(
-    () => modelData(data, activeColumns), [data, activeColumns],
-  );
-  const hasGaps = audit.after.gapCount > 0;
+  useEffect(() => {
+    if (!requestedTask) return;
+    setTask(prev => {
+      if ((requestedTask.task === "coint_var") !== (prev === "coint_var")) {
+        setGapStrategy(undefined);
+        setReports({});
+      }
+      return requestedTask.task;
+    });
+    setRunIssue(null);
+  }, [requestedTask]);
+
+  const baseAudit = useMemo(() => modelData(data, activeColumns).audit, [data, activeColumns]);
+  const hasGaps = baseAudit.after.gapCount > 0;
   const activeStrategy = hasGaps ? gapStrategy : undefined;
+  const previewTransform = task === "garch" ? garch.transform : "level";
+  const sampleInfo = useMemo(
+    () => modelData(data, activeColumns, activeStrategy, { transform: previewTransform }),
+    [data, activeColumns, activeStrategy, previewTransform],
+  );
+  const { payload: sample, audit } = sampleInfo;
 
   const { continuous, longest, segmented } = useMemo(() => ({
     continuous: hasGaps ? null : safePrepare(data.rows, activeColumns),
@@ -132,6 +358,7 @@ export function ModelPanel({ source, run, busy, loading }: {
     : `${adf.regression} + ${adf.autolag}`;
 
   function validate() {
+    if (data.metadata?.modelBlock) return data.metadata.modelBlock;
     if (multi && group.length < 2) return "协整与 VAR 至少需要两个数值列，请更换数据源。";
     if (audit.duplicates.length) return "检测到重复日期冲突，请先修正原始数据后重新导入。";
     if (hasGaps && !activeStrategy) {
@@ -162,14 +389,14 @@ export function ModelPanel({ source, run, busy, loading }: {
     } else {
       setReports({ ...reports, [key]: undefined });
     }
-    setError("");
+    setRunIssue(null);
   }
 
   function selectGapStrategy(next: GapStrategy) {
     if (next === gapStrategy) return;
     setGapStrategy(next);
     setReports({});
-    setError("");
+    setRunIssue(null);
   }
 
   function toggle(key: string) {
@@ -179,25 +406,42 @@ export function ModelPanel({ source, run, busy, loading }: {
     setGroup(next);
     setGapStrategy(undefined);
     setSettings({ ...settings, coint_var: { ...joint, y, x } });
-    setReports({ ...reports, coint_var: undefined });
-    setError("");
+    setReports({});
+    setRunIssue(null);
   }
 
-  async function estimate() {
+  async function estimate(exploratoryOverride = false) {
     const request: ModelRequest = task === "adf"
       ? { task, payload: { ...sample, gapStrategy: activeStrategy, ...adf } }
       : task === "arima"
         ? { task, payload: { ...sample, gapStrategy: activeStrategy, ...arima, ...(arima.d === "auto" ? { adfSettings: adf } : {}) } }
         : task === "garch"
           ? { task, payload: { ...sample, gapStrategy: activeStrategy, ...garch } }
-          : { task, payload: { ...sample, gapStrategy: activeStrategy, ...joint, adfSettings: adf } };
-    setError("");
+          : {
+            task,
+            payload: {
+              ...sample, gapStrategy: activeStrategy, ...joint, adfSettings: adf,
+              ...(exploratoryOverride ? { exploratory: true } : {}),
+            },
+          };
+    setRunIssue(null);
     try {
       const result = await run(request);
       setReports({ ...reports, [task]: { request, result } });
     } catch (caught) {
       if (caught instanceof DOMException && caught.name === "AbortError") return;
-      setError(caught instanceof Error ? caught.message : "模型估计失败，请检查数据与参数。");
+      if (caught instanceof ModelRunError) {
+        setRunIssue(caught.issue);
+      } else {
+        setRunIssue({
+          kind: "runtime_error",
+          code: "execution",
+          headline: "模型估计未能完成。",
+          guidance: "请检查所选变量与设定，必要时重置引擎后重试。",
+          diagnosticDetails: { raw: caught instanceof Error ? caught.message : String(caught) },
+          suggestedAction: "reset_engine",
+        });
+      }
     }
   }
 
@@ -208,7 +452,7 @@ export function ModelPanel({ source, run, busy, loading }: {
       setReports({});
     }
     setTask(key);
-    setError("");
+    setRunIssue(null);
   }
 
   const longestSpan = longest?.value?.intervals[0];
@@ -251,8 +495,8 @@ export function ModelPanel({ source, run, busy, loading }: {
             change={value => {
               setTarget(value);
               setGapStrategy(undefined);
-              setReports({ coint_var: reports.coint_var });
-              setError("");
+              setReports({});
+              setRunIssue(null);
             }} />}
           {task === "adf" && <>
             <Field label="回归设定" value={adf.regression} options={["c", "ct", "n"] as const}
@@ -347,15 +591,37 @@ export function ModelPanel({ source, run, busy, loading }: {
               ? `分段差分模式 · 共 ${segmentedPreview?.intervals.length ?? 0} 段 / ${segmentedTotalDiffs} 个相邻差分`
               : `完整样本 ${audit.after.count} 期　剔除缺失 ${audit.alignmentLoss} 期`}
         </p>
-        {(issue || error) && <p className="data-error" role="alert">{issue || error}</p>}
-        <button className="button-primary" type="button" onClick={estimate} disabled={busy || !!issue}>
+        {issue && <p className="data-error" role="alert">{issue}</p>}
+        <button className="button-primary" type="button" onClick={() => void estimate()} disabled={busy || !!issue}>
           {busy ? <LoaderCircle size={16} strokeWidth={1.65} className="motion-safe:animate-spin" /> :
             <Play size={16} strokeWidth={1.65} />}
           {busy ? loading ? "正在加载引擎" : "正在计算" : activeStrategy === "segmented-diff" ? "输出分段差分" : "运行模型"}
         </button>
         <p className="lab-note">{config.note}</p>
       </div>
-      {report ? <Results key={task} {...report} /> : <Preview source={source} columns={sample.columns} />}
+      <div className="wb-right-col">
+        {runIssue && (
+          <IssueCard
+            issue={runIssue}
+            onReturnAdf={() => selectTask("adf")}
+            onResetEngine={onResetEngine ? () => { onResetEngine(); setRunIssue(null); } : undefined}
+          />
+        )}
+        {report
+          ? (
+            <Results
+              key={task}
+              {...report}
+              busy={busy}
+              onReturnAdf={col => {
+                if (col && data.columns.includes(col)) setTarget(col);
+                selectTask("adf");
+              }}
+              onRunExploratoryVar={() => void estimate(true)}
+            />
+          )
+          : <Preview source={source} columns={sample.columns} sampleInfo={sampleInfo} strategy={activeStrategy} />}
+      </div>
     </div>
   </>;
 }

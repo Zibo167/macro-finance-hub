@@ -1,15 +1,32 @@
 "use client";
 
 import {
-  createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode,
+  createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode,
 } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { CornerDownLeft, Search, X } from "lucide-react";
-import { searchArticles, tokenize } from "@/lib/content/search";
-import { disciplines, type SearchEntry } from "@/types/content";
+import { ArrowRight, CornerDownLeft, Search, TriangleAlert, X } from "lucide-react";
+import { normalizeSearchQuery, tokenize } from "@/lib/content/search";
+import { searchCatalog } from "@/lib/search/catalog";
+import type { CatalogEntry } from "@/types/content";
 
 const OpenSearch = createContext<() => void>(() => {});
+
+function normalizePath(pathname: string) {
+  return pathname.endsWith("/") ? pathname : pathname + "/";
+}
+
+function dispatchRouteSync(href: string) {
+  if (typeof window === "undefined") return;
+  try {
+    const target = new URL(href, window.location.origin);
+    if (normalizePath(target.pathname) === normalizePath(window.location.pathname)) {
+      window.dispatchEvent(new CustomEvent("macro:navigate", { detail: { href, search: target.search } }));
+    }
+  } catch {
+    // Ignore malformed relative links.
+  }
+}
 
 export function SearchTrigger({ large = false }: { large?: boolean }) {
   const open = useContext(OpenSearch);
@@ -19,7 +36,7 @@ export function SearchTrigger({ large = false }: { large?: boolean }) {
     <button type="button" className={large ? "search-trigger large" : "search-trigger"}
       aria-haspopup="dialog" aria-label="全局搜索" aria-keyshortcuts="Control+k Meta+k" onClick={open}>
       <Search size={large ? 18 : 16} strokeWidth={1.65} />
-      <span>{large ? "搜索文章、公式或关键词" : "搜索"}</span>
+      <span>{large ? "搜索文章、模型、数据或利差" : "搜索"}</span>
       <kbd>{mac ? "⌘ K" : "Ctrl K"}</kbd>
     </button>
   );
@@ -33,14 +50,18 @@ function Highlight({ text, terms }: { text: string; terms: string[] }) {
   );
 }
 
-export function GlobalSearchDialog({ index, children }: { index: SearchEntry[]; children: ReactNode }) {
+export function GlobalSearchDialog({ catalog, children }: { catalog: CatalogEntry[]; children: ReactNode }) {
   const router = useRouter();
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const terms = tokenize(query);
-  const results = searchArticles(index, query);
+  const normalized = normalizeSearchQuery(query);
+  const terms = useMemo(() => tokenize(normalized), [normalized]);
+  const { groups, directionNotice } = useMemo(() => searchCatalog(catalog, query), [catalog, query]);
+  const flatEntries = useMemo(() => groups.flatMap(group => group.entries), [groups]);
+  const indexById = useMemo(() => new Map(flatEntries.map((item, i) => [item.id, i])), [flatEntries]);
+  const safeActive = flatEntries.length ? Math.min(active, flatEntries.length - 1) : 0;
 
   const open = useCallback(() => {
     document.querySelector<HTMLDialogElement>(".drawer dialog[open]")?.close();
@@ -49,6 +70,21 @@ export function GlobalSearchDialog({ index, children }: { index: SearchEntry[]; 
     dialog.current?.showModal();
     input.current?.focus();
   }, []);
+
+  const navigate = useCallback((href: string) => {
+    dialog.current?.close();
+    router.push(href);
+    dispatchRouteSync(href);
+  }, [router]);
+
+  function handleLinkClick(event: MouseEvent<HTMLAnchorElement>, href: string) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      dialog.current?.close();
+      return;
+    }
+    dialog.current?.close();
+    dispatchRouteSync(href);
+  }
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -78,19 +114,18 @@ export function GlobalSearchDialog({ index, children }: { index: SearchEntry[]; 
             <Search size={21} strokeWidth={1.65} />
             <input ref={input} type="text" role="combobox" aria-controls="search-results"
               aria-expanded="true" aria-autocomplete="list" aria-label="关键词" autoComplete="off"
-              aria-activedescendant={results.length ? `result-${active}` : undefined}
+              aria-activedescendant={flatEntries.length ? `result-${safeActive}` : undefined}
               className="min-w-0 flex-1 py-2" value={query}
-              placeholder="搜索标题、章节、公式或正文…"
+              placeholder="搜索文章、计量模型、数据集、10Y−2Y 或剪刀差…"
               onChange={event => { setActive(0); setQuery(event.target.value); }}
               onKeyDown={event => {
-                if (event.nativeEvent.isComposing || !results.length) return;
+                if (event.nativeEvent.isComposing || !flatEntries.length) return;
                 if (event.key === "Enter") {
                   event.preventDefault();
-                  dialog.current?.close();
-                  router.push(results[active].href);
+                  navigate(flatEntries[safeActive].href);
                 } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                   event.preventDefault();
-                  const next = (active + (event.key === "ArrowDown" ? 1 : -1) + results.length) % results.length;
+                  const next = (safeActive + (event.key === "ArrowDown" ? 1 : -1) + flatEntries.length) % flatEntries.length;
                   setActive(next);
                   document.getElementById(`result-${next}`)?.scrollIntoView({ block: "nearest" });
                 }
@@ -101,22 +136,54 @@ export function GlobalSearchDialog({ index, children }: { index: SearchEntry[]; 
           </div>
           <div className="search-list">
             <p className="meta px-3 py-2" aria-live="polite">
-              {terms.length ? `找到 ${results.length} 篇研究` : "推荐阅读"}
+              {directionNotice
+                ? "减法方向相反 · 请确认口径后再对照查看"
+                : terms.length
+                  ? `找到 ${flatEntries.length} 条相关入口（${groups.length} 个分组）`
+                  : `全站索引 ${flatEntries.length} 条 · 可直接搜 ADF、ARIMA、10Y−2Y、剪刀差`}
             </p>
-            <div id="search-results" role="listbox" aria-label="搜索结果">
-              {results.map(({ article, snippet, href }, i) => (
-                <Link key={article.slug} id={`result-${i}`} href={href} role="option"
-                  tabIndex={-1} aria-selected={active === i} onMouseMove={() => setActive(i)}
-                  onClick={() => dialog.current?.close()}>
-                  <span className="meta">
-                    <Highlight text={disciplines[article.discipline].name} terms={terms} /> · 专题 0{article.chapter}
-                  </span>
-                  <strong><Highlight text={article.title} terms={terms} /></strong>
-                  <p><Highlight text={snippet || article.summary} terms={terms} /></p>
+            {directionNotice && (
+              <div className="search-direction-notice" role="status">
+                <div className="search-direction-head">
+                  <TriangleAlert size={16} strokeWidth={1.65} />
+                  <strong>减法方向相反提示</strong>
+                </div>
+                <p>{directionNotice.message}</p>
+                <Link href={directionNotice.href} className="search-direction-link"
+                  onClick={event => handleLinkClick(event, directionNotice.href)}>
+                  {directionNotice.label} <ArrowRight size={15} strokeWidth={1.65} />
                 </Link>
+              </div>
+            )}
+            <div id="search-results" role="listbox" aria-label="搜索结果">
+              {groups.map(group => (
+                <section key={group.type} className="search-group" aria-label={group.group}>
+                  <h3 className="search-group-title">
+                    <span>{group.group}</span>
+                    <small>{group.entries.length}</small>
+                  </h3>
+                  {group.entries.map(item => {
+                    const idx = indexById.get(item.id) ?? 0;
+                    return (
+                      <Link key={item.id} id={`result-${idx}`} href={item.href} role="option"
+                        tabIndex={-1} aria-selected={safeActive === idx}
+                        onMouseMove={() => setActive(idx)}
+                        onClick={event => handleLinkClick(event, item.href)}>
+                        <div className="search-item-meta">
+                          <span className="search-source-badge" data-source={item.sourceKind}>{item.sourceKind}</span>
+                          <span className="meta">{item.group}</span>
+                        </div>
+                        <strong><Highlight text={item.title} terms={terms} /></strong>
+                        <p><Highlight text={item.summary} terms={terms} /></p>
+                      </Link>
+                    );
+                  })}
+                </section>
               ))}
             </div>
-            {!results.length && <p className="px-4 py-8 text-center">试试更短的关键词，如「利率」或「CIP」。</p>}
+            {!directionNotice && !flatEntries.length && (
+              <p className="px-4 py-8 text-center">试试更短的关键词，如「ADF」「10Y−2Y」「剪刀差」或「CIP」。</p>
+            )}
           </div>
           <div className="search-hints flex gap-5 border-t px-5 py-3">
             <span>↑ ↓ 选择</span><span><CornerDownLeft size={13} strokeWidth={1.65} /> 打开</span>

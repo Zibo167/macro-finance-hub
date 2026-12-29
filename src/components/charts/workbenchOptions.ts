@@ -184,6 +184,7 @@ export function residualOptions(result: CointVarResult): EChartsOption {
 }
 
 export function irfOptions({ irf }: CointVarResult, impulseIndex: number, responseIndex: number): EChartsOption {
+  if (!irf) return timeline([], []);
   const path = (values: number[][][]) => values.map(matrix => matrix[responseIndex][impulseIndex]);
   return timeline(irf.orth_irfs.map((_, h) => String(h)), [{
     name: "正交脉冲响应", values: path(irf.orth_irfs), color: ink.royal, markers: true,

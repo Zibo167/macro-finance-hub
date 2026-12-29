@@ -105,11 +105,24 @@ describe("工作台静态导出与 Python 接口", () => {
       await expect(first).rejects.toMatchObject({ name: "AbortError" });
       expect(threads[0].terminate).toHaveBeenCalledOnce();
       const second = client.run(request);
-      threads[0].onmessage!({ data: { type: "error", message: "旧消息", fatal: true } });
+      const failure = {
+        type: "error", fatal: true, kind: "runtime_error", code: "engine_load", headline: "加载失败",
+        guidance: "重新加载", diagnosticDetails: { raw: "网络断开" }, suggestedAction: "reset_engine",
+      } as const;
+      threads[0].onmessage!({ data: failure });
       expect(error).not.toHaveBeenCalled();
-      threads[1].onmessage!({ data: { type: "error", message: "样本过短", requestId: 2, fatal: false } });
-      await expect(second).rejects.toThrow("样本过短");
+      const block = {
+        type: "error", fatal: false, requestId: 2, kind: "statistical_block", code: "insufficient_sample",
+        headline: "样本过短", guidance: "请扩大样本范围", diagnosticDetails: { raw: "少于 20 期" },
+        suggestedAction: "inspect_diagnostics",
+      } as const;
+      threads[1].onmessage!({ data: block });
+      await expect(second).rejects.toMatchObject({ message: "样本过短", issue: block });
       expect(threads[1].terminate).not.toHaveBeenCalled();
+      const third = client.run(request);
+      threads[1].onmessage!({ data: failure });
+      await expect(third).rejects.toMatchObject({ kind: "runtime_error", issue: failure });
+      expect(threads[1].terminate).toHaveBeenCalledOnce();
     } finally {
       client.reset();
       vi.unstubAllGlobals();
@@ -151,7 +164,11 @@ describe("工作台静态导出与 Python 接口", () => {
     expect(loadPackage).toHaveBeenCalledWith(["numpy", "pandas", "scipy", "statsmodels"]);
     expect(clear).toHaveBeenCalledTimes(2);
     expect(messages.filter(m => m.type !== "status")).toEqual([
-      { type: "error", requestId: 1, fatal: false, message: "ValueError: 无效数据" },
+      {
+        type: "error", requestId: 1, fatal: false, kind: "runtime_error", code: "execution",
+        headline: "本地计算发生异常。", guidance: expect.stringContaining("重置引擎"), suggestedAction: "reset_engine",
+        diagnosticDetails: { raw: "ValueError: 无效数据" },
+      },
       { type: "result", requestId: 2, result: { task: "adf", value: null } },
     ]);
     const statuses = messages.filter(m => m.type === "status");
@@ -266,6 +283,7 @@ describe.each([260, 960])("计量图表 · %i px", width => {
     const bounds = (sign: number) => paths.map(matrix => matrix.map(row => row.map(v => v + sign * 1.96 * 0.1)));
     const result: CointVarResult = {
       task: "coint_var", dates, columns: ["us_10y", "cn_10y"], mode: "diff", lag: 1, stable: true,
+      autoGate: "continue_diagnostics", varPaused: false, exploratory: false, uncertainVariables: [],
       cointegrationPrerequisiteMet: true, cointegrationWarning: null,
       integrationEvidence: { us_10y: evidence, cn_10y: evidence },
       varTransform: {

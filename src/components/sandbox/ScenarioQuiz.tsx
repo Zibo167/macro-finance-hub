@@ -25,7 +25,11 @@ const advice = {
   liquidity: "检查央行是否冲销，并区分银行准备金和企业可获得的信贷。",
 };
 
-export function ScenarioQuiz() {
+export function ScenarioQuiz({
+  requestedScenario,
+}: {
+  requestedScenario?: { id: ScenarioId; version: number } | null;
+} = {}) {
   const [filter, setFilter] = useState<Filter>("all");
   const [question, setQuestion] = useState(questions[0]);
   const [drafts, setDrafts] = useState<Partial<Record<ScenarioId, Partial<ScenarioAnswers>>>>({});
@@ -33,6 +37,14 @@ export function ScenarioQuiz() {
   const paper = useRef<HTMLFormElement>(null);
   const report = useRef<HTMLElement>(null);
   const active = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!requestedScenario) return;
+    const match = questions.find(item => item.id === requestedScenario.id);
+    if (!match) return;
+    setFilter("all");
+    setQuestion(match);
+  }, [requestedScenario]);
   const { score, total, results, completed, byDimension } = scoreScenarioAnswers(submitted);
   const visible = questionsFor(filter);
   const pending = visible.filter(q => !submitted[q.id]);

@@ -6,15 +6,15 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, describe, expect, it } from "vitest";
 import { Results } from "@/components/workbench/Results";
-import { parseMacroCsv } from "../../quant/csv";
+import { computeSeriesStats, parseMacroCsv, prepareWorkbenchDataset } from "../../quant/csv";
 import { annotateDataset, describeUpload, macroDatasets } from "../../quant/datasets";
 import { decideAdf, integrationOrder } from "../../quant/econometrics";
 import { prepareTimeSeries, type GapStrategy } from "../../quant/timeIndex";
 import { modelData } from "../modelData";
 import { pythonScripts, reproductionCode } from "../scripts";
-import type { AdfSettings, ModelData, ModelRequest, ModelResult } from "../types";
+import type { AdfSettings, ModelData, ModelIssue, ModelRequest, ModelResult } from "../types";
 
-const read = (filename: string) => readFileSync(join("macro-handoff", "05_测试样例", filename), "utf8");
+const read = (filename: string) => readFileSync(join("macro-handoff-v2", "fixtures", filename), "utf8");
 const cases: {
   regression: "c" | "ct"; autolag: "AIC" | "BIC"; lag: number; nobs: number;
   statistic_display: number; critical_5pct_display: number; p_display: string;
@@ -49,6 +49,10 @@ describe("ADF 的未舍入左尾临界规则", () => {
 const rates = macroDatasets[0];
 const data = annotateDataset(parseMacroCsv(readFileSync(join("public", rates.path), "utf8")), rates);
 const cpi = modelData(data, ["us_cpi_yoy"]).payload;
+const withSpread = prepareWorkbenchDataset(data, { includeSpread: true });
+const derived = modelData(withSpread, [withSpread.columns.at(-1)!], undefined, { startDate: "2023-01" }).payload;
+const edited = structuredClone(derived);
+edited.values[0][0] = edited.values[0][0]! + 1;
 const aic: AdfSettings = { regression: "c", autolag: "AIC", lag: 1 };
 const bic: AdfSettings = { ...aic, autolag: "BIC" };
 
@@ -102,17 +106,14 @@ import contextlib, io, json, sys
 results = {}
 for name, code in json.load(sys.stdin).items():
     scope = {}
-    try:
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            exec(code, scope)
-        results[name] = json.loads(output.getvalue())
-        if name == "cpi":
-            decision = scope["adf_decision"]
-            critical = {"1%": -3.5, "5%": -2.9, "10%": -2.6}
-            results["boundary"] = [decision(t, p, critical, "原序列") for t, p in
-                                   [(-2.9, 0.049), (-2.90000001, 0.05)]]
-    except ValueError as exc:
-        results[name] = {"error": str(exc)}
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        exec(code, scope)
+    results[name] = json.loads(output.getvalue())
+    if name == "cpi":
+        decision = scope["adf_decision"]
+        critical = {"1%": -3.5, "5%": -2.9, "10%": -2.6}
+        results["boundary"] = [decision(t, p, critical, "原序列") for t, p in
+                               [(-2.9, 0.049), (-2.90000001, 0.05)]]
 print(json.dumps(results, ensure_ascii=False, allow_nan=False))
 `;
 
@@ -132,6 +133,7 @@ const borderline: ModelData = {
 };
 const requests = {
   cpi: adf(cpi), bic: adf(cpi, bic), trend: adf(cpi, { ...aic, regression: "ct" }),
+  spread: adf(derived), edited: adf(edited),
   fixed: adf(cpi, { ...aic, autolag: "fixed", lag: 0 }),
   regular: adf(rawSingle("regular")), unsorted: adf(rawSingle("unsorted")),
   duplicate: adf({ ...rawSingle("duplicate"), gapStrategy: "longest-contiguous" }),
@@ -142,6 +144,8 @@ const requests = {
   jointLong: joint(longest), jointSegments: joint(segmented),
   trimmed: joint(trimmed),
   unknown: joint(modelData(data, ["us_cpi_yoy", "us_10y"]).payload),
+  unknownTrend: joint(modelData(data, ["us_cpi_yoy", "cn_10y"]).payload, { ...aic, regression: "ct" }),
+  insufficient: adf({ ...cpi, metadata: { ...cpi.metadata!, modelBlock: "观察月不足，禁止拟合。" } }),
   jointBic: joint(modelData(data, ["us_cpi_yoy", "us_10y"]).payload, bic),
   eligible: joint(modelData(data, ["us_10y", "cn_10y"]).payload),
   extraVar: { task: "coint_var", payload: {
@@ -156,15 +160,19 @@ const requests = {
   garch: { task: "garch", payload: {
     ...modelData(data, ["usdcny"]).payload, periodsPerYear: 12, transform: "pct_return",
   } },
+  garchDiff: { task: "garch", payload: {
+    ...modelData(data, ["usdcny"], undefined, { startDate: "2019-01", endDate: "2024-12" }).payload,
+    periodsPerYear: 12, transform: "diff",
+  } },
 } satisfies Record<string, ModelRequest>;
 
 type Key = keyof typeof requests;
-type Output = ModelResult | { error: string };
+type Output = ModelResult | ModelIssue;
 type Runs = Record<Key, Output> & { boundary: ReturnType<typeof decideAdf>[] };
 let runs: Runs;
 function result(key: Key) {
   const value = runs[key];
-  if ("error" in value) throw new Error(key + " " + value.error);
+  if ("headline" in value) throw new Error(key + " " + value.headline);
   return value;
 }
 
@@ -256,13 +264,18 @@ describe.skipIf(!python)("本地 statsmodels 直接执行导出脚本", () => {
     expect(sorted.sample.audit.wasUnsorted).toBe(true);
     expect(sorted.sample.differenceSegments).toEqual(regular.sample.differenceSegments);
     expect(sorted.sample.differenceSegments[0]).toHaveLength(59);
-    expect(runs.duplicate).toMatchObject({ error: expect.stringMatching(/2022-02.*106.65.*102.4/) });
+    expect(runs.duplicate).toMatchObject({
+      kind: "statistical_block", headline: expect.stringMatching(/2022-02.*106.65.*102.4/),
+    });
   });
 
   it("单选 B 保留 60 期，所有模型拒绝未处理断点", () => {
     expect(result("onlyB").sample.audit.after).toMatchObject({ count: 60, gapCount: 0 });
     for (const key of ["missing", "value", "jointGap", "garchGap", "arimaGap"] as const) {
-      expect(runs[key]).toMatchObject({ error: expect.stringMatching(/2022-02.*不自动插值/) });
+      expect(runs[key]).toMatchObject({
+        kind: "statistical_block", code: "time_gap", suggestedAction: "inspect_diagnostics",
+        headline: expect.stringMatching(/2022-02.*不自动插值/),
+      });
     }
   });
 
@@ -334,9 +347,13 @@ describe.skipIf(!python)("本地 statsmodels 直接执行导出脚本", () => {
       expect(root.textContent).not.toContain("拒绝无协整的原假设");
       expect(tableRows(root, "Engle–Granger 两步协整检验")).toHaveLength(0);
     }
-    expect(result("unknown")).toMatchObject({ integrationEvidence: {
-      us_cpi_yoy: { integrationOrder: "undetermined", diff: { disagreement: true } },
-    } });
+    expect(result("unknown")).toMatchObject({
+      varPaused: true, autoGate: "pause", exploratory: false, irf: null,
+      uncertainVariables: ["us_cpi_yoy"],
+      integrationEvidence: {
+        us_cpi_yoy: { integrationOrder: "undetermined", diff: { disagreement: true } },
+      },
+    });
     expect(result("stationary")).toMatchObject({ integrationEvidence: {
       x: { integrationOrder: "I(0)" }, y: { integrationOrder: "I(0)" },
     } });
@@ -369,12 +386,69 @@ describe.skipIf(!python)("本地 statsmodels 直接执行导出脚本", () => {
   });
 
   it("ARIMA 自动阶数受同一 ADF 约束，保留手动输入", () => {
-    expect(runs.autoUnknown).toMatchObject({ error: expect.stringMatching(/单整阶数未定.*不能自动.*一阶差分仍不能拒绝单位根/) });
+    expect(runs.autoUnknown).toMatchObject({
+      kind: "statistical_block", code: "undetermined_order", suggestedAction: "return_adf",
+      headline: "暂时无法自动确定差分阶数，请检查趋势项和滞后设定。", guidance: expect.stringContaining("返回 ADF"),
+      diagnosticDetails: { raw: expect.stringMatching(/单整阶数未定.*不能自动.*一阶差分仍不能拒绝单位根/) },
+    });
     expect(result("autoOne")).toMatchObject({ d: 1, adfEvidence: { integrationOrder: "I(1)", autolag: "BIC" } });
     expect(result("autoZero")).toMatchObject({ d: 0, adfEvidence: { integrationOrder: "I(0)" } });
     expect(result("manual")).toMatchObject({ d: 1, adfEvidence: null });
     expect(report("autoOne").textContent).toMatch(/自动差分依据.*BIC.*I\(1\).*自动取差分阶数 d = 1/);
     expect(report("manual").textContent).not.toContain("自动差分依据");
+  });
+
+  it("R1、F2、F3 自动选阶的诊断保留未舍入的 ADF 双行证据、滞后和回归观测数", () => {
+    const standalone = result("cpi");
+    if (standalone.kind !== "model" || standalone.task !== "adf") throw new Error("缺少 ADF 结果");
+    expect(runs.autoUnknown).toMatchObject({ diagnosticDetails: { adfEvidence: standalone.comparisons[0] } });
+    expect(standalone.diff.nObs).toBe(standalone.sampleSize - 1 - 1 - standalone.diff.usedLag);
+    const longestRun = result("longest");
+    if (longestRun.kind !== "model" || longestRun.task !== "adf") throw new Error("缺少最长区间结果");
+    expect(longestRun.sample.audit.after.count).toBe(59);
+    expect(longestRun.sampleSize).toBe(34);
+    expect(longestRun.level.nObs).toBe(34 - 1 - longestRun.level.usedLag);
+    expect(longestRun.diff.nObs).toBe(34 - 2 - longestRun.diff.usedLag);
+  });
+
+  it("R4 含趋势 AIC 的 CPI 与中国国债只能做描述性回归，保留 VAR 变换与排序", () => {
+    expect(result("unknownTrend")).toMatchObject({
+      varPaused: true, autoGate: "pause", irf: null,
+      cointegrationPrerequisiteMet: false, coint: { statistic: null },
+      integrationEvidence: { us_cpi_yoy: { regression: "ct", autolag: "AIC", integrationOrder: "undetermined" } },
+      varTransform: { mode: "diff", shockOrder: ["us_cpi_yoy", "cn_10y"] },
+    });
+    expect(tableRows(report("unknownTrend"), "Engle–Granger 两步协整检验")).toHaveLength(0);
+  });
+
+  it("来源声明样本不足时即使跳过界面仍阻止运行", () => {
+    expect(runs.insufficient).toMatchObject({
+      kind: "statistical_block", code: "insufficient_sample", headline: "观察月不足，禁止拟合。",
+    });
+  });
+
+  it("D1 只选择派生列建模时仍保留两腿的顺序、输入与单位，独立脚本拒绝改值", () => {
+    expect(derived.metadata?.units).toEqual({ [derived.columns[0]]: "bp", us_10y: "%", us_2y: "%" });
+    expect(derived.spreadInputs).toHaveLength(36);
+    expect(derived.spreadInputs!.at(-1)).toEqual([data.rows.at(-1)!.values.us_10y, data.rows.at(-1)!.values.us_2y]);
+    expect(result("spread")).toMatchObject({
+      task: "adf", sampleSize: 36, level: { values: derived.values.flat() },
+      metadata: { spread: { columnId: derived.columns[0], left: "us_10y", right: "us_2y" } },
+    });
+    expect(runs.edited).toMatchObject({ kind: "statistical_block", code: "invalid_spread" });
+  });
+
+  it.each(["garch", "garchDiff"] as const)("F2 %s 变换后统计与 Python 实际收益序列一致", key => {
+    const { columns, dates, transform } = requests[key].payload;
+    const preview = modelData(data, columns, undefined, { startDate: dates[0], endDate: dates.at(-1), transform });
+    const run = result(key);
+    if (run.kind !== "model" || run.task !== "garch") throw new Error("缺少 GARCH 结果");
+    const summary = computeSeriesStats(run.returns);
+    expect(preview.rawStats.count).toBe(run.returns.length + 1);
+    expect(preview.effectiveStats).toMatchObject({
+      start: run.dates[0], end: run.dates.at(-1), count: run.returns.length, transform,
+      mean: expect.closeTo(summary.mean!, 10), stdDev: expect.closeTo(summary.stdDev!, 10),
+    });
   });
 
   it("额外 VAR 变量阶数未定时，仅提示 VAR 风险，协整证据按 Y、X 排列且不改变冲击顺序", () => {

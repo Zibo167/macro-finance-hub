@@ -1,25 +1,19 @@
 import { useEffect, useState } from "react";
-import { BookOpen, SlidersHorizontal } from "lucide-react";
+import { BookOpen, Check, Link2, SlidersHorizontal, TriangleAlert } from "lucide-react";
 import type { EChartsOption, LineSeriesOption } from "echarts";
 import { EChartsClient, ink } from "@/components/charts/EChartsClient";
 import {
-  compareCurveSlope, policyPresets as presets, simulateCentralBankPolicy, steadyPolicy as steady,
-  type CurveResult, type NelsonSiegelPoint,
+  compareCurveSlope, policyPresets as presets, type NelsonSiegelPoint,
 } from "@/lib/quant/monetary";
-import { articleCurvePreset, curveCsv, curveReproductionCode, parseCurvePreset } from "@/lib/quant/curvePresets";
+import {
+  articleCurvePreset, curveCsv, curveReproductionCode, parseCurveState, policyControls as controls,
+  resolveCurveState, sliderScale, type CurveSelection, type CurveState,
+} from "@/lib/quant/curvePresets";
 import { MetadataDrawer, ScopeTag } from "@/components/ui/MetadataDrawer";
 import { LabHeading, percent, ResetButton, signed, Slider, Stat } from "./Controls";
 
-const controls = [
-  ["demandReserveRatio", "存款准备金率", 1, 20, 0.5],
-  ["policyRate", "央行政策利率", -1, 10, 0.05],
-  ["inflationExpectation", "通胀预期", -2, 10, 0.1],
-  ["outputGap", "产出缺口", -6, 6, 0.1],
-  ["currencyRatio", "现金漏损率", 0, 40, 0.5],
-  ["excessReserveRatio", "超额准备金率", 0, 6, 0.1],
-  ["monetaryBase", "基础货币", 10, 80, 1],
-] as const;
-const baseline = simulateCentralBankPolicy(steady);
+const baseline = resolveCurveState({ preset: "steady" }).policyResult;
+const staticState = parseCurveState("");
 const articleSpread = signed(articleCurvePreset.spreadBps, 2);
 const baselineSpread = signed(baseline.spreadBps, 1);
 const tenors = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 20, 30];
@@ -61,17 +55,35 @@ function curveOptions(curve: NelsonSiegelPoint[], activeName: string, watermark:
 }
 
 export function PolicyLab() {
-  const [input, setInput] = useState<typeof steady>(presets[1][1]);
-  const [articleMode, setArticleMode] = useState(false);
+  const [state, setState] = useState<CurveState | null>(null);
+  const [copiedQuery, setCopiedQuery] = useState<string | null>(null);
+  const linkCopied = copiedQuery === state?.query;
 
   useEffect(() => {
-    if (parseCurvePreset(window.location.search)) {
-      setArticleMode(true);
-    }
+    const restore = () => setState(parseCurveState(window.location.search));
+    const onNavigate = (event: Event) => {
+      const detail = (event as CustomEvent<{ search?: string }>).detail;
+      const search = detail?.search ?? window.location.search;
+      if (new URLSearchParams(search).get("tab") === "quiz") return;
+      setState(parseCurveState(search));
+    };
+    restore();
+    window.addEventListener("popstate", restore);
+    window.addEventListener("macro:navigate", onNavigate);
+    return () => {
+      window.removeEventListener("popstate", restore);
+      window.removeEventListener("macro:navigate", onNavigate);
+    };
   }, []);
 
-  const policyResult = simulateCentralBankPolicy(input);
-  const activeCurve: CurveResult = articleMode ? articleCurvePreset : policyResult;
+  useEffect(() => {
+    if (!copiedQuery) return;
+    const timer = setTimeout(() => setCopiedQuery(null), 1800);
+    return () => clearTimeout(timer);
+  }, [copiedQuery]);
+
+  const { preset, input, activeCurve, policyResult, guidance } = state ?? staticState;
+  const articleMode = preset === articleCurvePreset.id;
   const { multiplier, moneySupply, policyDeviationBps, taylorTargetRate } = policyResult;
   const { spreadBps, curveShape, curve, params, metadata } = activeCurve;
   const coincident = !articleMode && curve.every((point, i) => point.yield === baseline.curve[i].yield);
@@ -79,19 +91,36 @@ export function PolicyLab() {
     ? compareCurveSlope(spreadBps, { label: "基准稳健", spreadBps: baseline.spreadBps })
     : null;
 
-  function choosePolicy(preset: typeof steady) {
-    setArticleMode(false);
-    setInput(preset);
+  function choose(selection: CurveSelection) {
+    const next = resolveCurveState(selection);
+    if (window.location.search !== next.query) {
+      if (preset === null && next.preset === null) window.history.replaceState(null, "", next.query);
+      else window.history.pushState(null, "", next.query);
+    }
+    setCopiedQuery(null);
+    setState(next);
   }
 
-  function updateSlider(key: (typeof controls)[number][0], scaledValue: number, scale: number) {
-    setArticleMode(false);
-    setInput({ ...input, [key]: scaledValue / scale });
+  async function copyShareUrl() {
+    if (!state) return;
+    try {
+      const url = new URL(state.query, window.location.href);
+      await navigator.clipboard.writeText(url.toString());
+      setCopiedQuery(state.query);
+    } catch {
+      setCopiedQuery(null);
+    }
   }
 
   return (
-    <section>
+    <section style={state === null ? { visibility: "hidden" } : undefined}>
       <LabHeading title="央行政策与利率模拟器" reading="利率与期限结构" href="/knowledge/monetary/interest-rates-and-yield-curve/" />
+      {guidance && (
+        <aside className="policy-guidance-banner" role="status">
+          <TriangleAlert size={16} strokeWidth={1.65} />
+          <span>{guidance}</span>
+        </aside>
+      )}
       {articleMode && (
         <div className="article-preset-banner tabular-nums" role="status">
           <div>
@@ -106,7 +135,7 @@ export function PolicyLab() {
               复现 10Y−2Y = {articleSpread} bp（与政策「基准稳健」{baselineSpread} bp 相互独立）。
             </p>
           </div>
-          <button type="button" className="data-link" onClick={() => choosePolicy(steady)}>
+          <button type="button" className="data-link" onClick={() => choose({ preset: "steady" })}>
             <SlidersHorizontal size={15} strokeWidth={1.65} />切换至政策「基准稳健」
           </button>
         </div>
@@ -115,27 +144,34 @@ export function PolicyLab() {
         <div className="lab-controls">
           <div className="lab-row">
             <h3>政策情景</h3>
-            <ResetButton label="回到基准" onClick={() => choosePolicy(steady)} />
+            <div className="policy-control-actions">
+              <button type="button" className="reset-lab" onClick={() => void copyShareUrl()}
+                title="复制当前预设或自定义参数的分享地址">
+                {linkCopied ? <Check size={14} strokeWidth={1.65} /> : <Link2 size={14} strokeWidth={1.65} />}
+                {linkCopied ? "已复制链接" : "复制分享地址"}
+              </button>
+              <ResetButton label="回到基准" onClick={() => choose({ preset: "steady" })} />
+            </div>
           </div>
           <div role="group" aria-label="经典政策情景" className="lab-choices">
-            {presets.map(([title, preset]) => (
+            {presets.map(([title, , id]) => (
               <button type="button" key={title}
-                aria-pressed={!articleMode && controls.every(([key]) => Math.abs(input[key] - preset[key]) < 1e-10)}
-                onClick={() => choosePolicy(preset)}>{title}</button>
+                aria-pressed={preset === id}
+                onClick={() => choose({ preset: id })}>{title}</button>
             ))}
             <button type="button" className="preset-article-btn"
               aria-pressed={articleMode}
-              onClick={() => setArticleMode(true)}>
+              onClick={() => choose({ preset: articleCurvePreset.id })}>
               <BookOpen size={14} strokeWidth={1.65} />文章表 1 固定曲线（{articleSpread} bp）
             </button>
           </div>
           <div className="lab-sliders" data-dimmed={articleMode}>
             {controls.map(([key, label, min, max, step]) => {
-              const scale = key === "monetaryBase" ? 1 : 100;
+              const scale = sliderScale(key);
               return <Slider key={key} label={label} min={min} max={max} step={step}
                 value={Number((input[key] * scale).toFixed(2))}
                 display={key === "monetaryBase" ? input[key] + " 万亿元" : percent(input[key])}
-                onChange={value => updateSlider(key, value, scale)} />;
+                onChange={value => choose({ preset: null, input: { ...input, [key]: value / scale } })} />;
             })}
           </div>
           <p className="lab-note">

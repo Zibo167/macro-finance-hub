@@ -8,7 +8,7 @@ import { DataDashboard } from "@/components/data/DataDashboard";
 import { Workbench } from "@/components/workbench/Workbench";
 import { parseMacroCsv } from "@/lib/quant/csv";
 import { loadMacroDataset, macroDatasets } from "@/lib/quant/datasets";
-import { metadataComment } from "@/lib/quant/metadata";
+import { metadataComment, readMetadata } from "@/lib/quant/metadata";
 import { button, change, click, download, mount } from "./dom";
 
 vi.mock(import("@/components/charts/EChartsClient"), async original => ({
@@ -21,7 +21,8 @@ const fixture = (name: string) => readFile(join("macro-handoff", "05_测试样�
 const python = ["python", "python3"].find(cmd => spawnSync(cmd, ["-V"]).status === 0);
 
 function checkScript(page: HTMLElement, csv: string) {
-  const { rows, metadata } = parseMacroCsv(csv);
+  const { rows } = parseMacroCsv(csv);
+  const { metadata } = readMetadata(csv);
   const { left, right, multiplier } = metadata!.spread!;
   const values = rows.map(({ date, values: v }) => {
     const a = v[left], b = v[right];
@@ -110,7 +111,8 @@ describe("看板导入、口径与跨页传数", () => {
     });
     await upload(page, "口径.csv", comment + "\ndate,x,y\n2024-01,3,2\n2024-02,1e308,-1e308\n2024-03,,");
     const tag = () => page.querySelector(".data-cards .scope-tag")!.textContent;
-    expect(tag()).toBe("历史观测 · 测试口径 · 2024-01");
+    expect(tag()).toBe("本地 CSV · 口径.csv · 2024-01");
+    expect(page.querySelector(".meta-dl")?.textContent).toContain("文件声明 · 测试表（未经核对）");
     expect(page.querySelector(".meta-dl")?.textContent).toContain("2024-03-31");
     checkScript(page, await download(page, "导出 CSV"));
     await change(page.querySelector<HTMLSelectElement>('[aria-label="起始日期"]')!, "2024-03");
@@ -129,14 +131,15 @@ describe("看板导入、口径与跨页传数", () => {
     expect(slope()).toMatch(/2015-01.*−52.0 bp（走平）/);
     const csv = await download(page, "导出 CSV");
     expect(csv).toMatch(/^# macro-finance-v1 [^\r\n]+\r\ndate,/);
-    expect(parseMacroCsv(csv)).toEqual(datasets[0]);
+    expect(parseMacroCsv(csv).rows).toEqual(datasets[0].rows);
+    expect(readMetadata(csv).metadata).toEqual(datasets[0].metadata);
     checkScript(page, csv);
 
     const originalCode = page.querySelector("#spread code")!.textContent;
     await upload(page, "导出.csv", csv);
-    expect(card()).toContain("教学模拟 · 美债 · 2025-12");
-    expect(page.querySelector("#spread code")!.textContent).toBe(originalCode);
-    checkScript(page, csv);
+    expect(card()).toContain("本地 CSV · 导出.csv · 2025-12");
+    expect(page.querySelector("#spread code")!.textContent).not.toBe(originalCode);
+    checkScript(page, await download(page, "导出 CSV"));
     const start = page.querySelector<HTMLSelectElement>('[aria-label="起始日期"]')!;
     const end = page.querySelector<HTMLSelectElement>('[aria-label="结束日期"]')!;
     await change(start, "2022-10");
