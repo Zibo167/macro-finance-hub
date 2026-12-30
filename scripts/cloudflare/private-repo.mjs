@@ -2,7 +2,7 @@
  * D1-backed Choice V3 private research repository.
  * Matches scripts/private-server/repository.py behavior & wire contract 1-to-1.
  */
-import { TOPICS, buildBundle, comparisonWarnings, topicRequiredCodes } from "./private-topics.mjs";
+import { TOPICS, buildBundle, comparisonWarnings, topicRequiredCodes, withUnitCaveats } from "./private-topics.mjs";
 
 export class RepoError extends Error {
   constructor(status, code = "") {
@@ -13,13 +13,11 @@ export class RepoError extends Error {
 }
 
 function isValidIsoDate(year, month, day) {
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const d = new Date(Date.UTC(year, month - 1, day));
-  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+  return year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month);
 }
 
 function daysInMonth(year, month) {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return new Date(Date.UTC(year < 100 ? year + 400 : year, month, 0)).getUTCDate();
 }
 
 function pad4(n) {
@@ -153,10 +151,32 @@ function toMonthly(points, freq, firstMonth, lastMonth) {
   for (const pt of points) {
     const month = freq === "Q" ? bounds(pt.period)[1].slice(0, 7) : pt.period.slice(0, 7);
     if (month >= firstMonth && month <= lastMonth && (!months.has(month) || pt.value !== null)) {
-      months.set(month, { ...pt, period: month });
+      months.set(month, {
+        ...pt,
+        period: month,
+        obsDate: pt.obsDate || (freq === "D" || freq === "W" ? pt.period : null),
+      });
     }
   }
   return [...months.values()];
+}
+
+function isPartialMonth(month, start, end) {
+  const y = Number(month.slice(0, 4));
+  const m = Number(month.slice(5, 7));
+  const last = daysInMonth(y, m);
+  if (end && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(end) && end.slice(0, 7) === month && Number(end.slice(8, 10)) < last) {
+    return true;
+  }
+  if (start && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(start) && start.slice(0, 7) === month && Number(start.slice(8, 10)) > 1) {
+    return true;
+  }
+  return false;
+}
+
+function deltaUnit(unit) {
+  if (unit === "%") return "个百分点";
+  return unit || "较基期变化";
 }
 
 function csvCell(v) {
@@ -228,14 +248,14 @@ export class D1Repository {
       .all();
     const rows = rowsRes.results || [];
     if (rows.length > 0) {
-      this._catalogCache = rows.map((r) => JSON.parse(r.meta_json));
+      this._catalogCache = rows.map((r) => withUnitCaveats(JSON.parse(r.meta_json)));
       return this._catalogCache;
     }
     const row = await this.db
       .prepare("SELECT value FROM private_meta WHERE key = 'catalog'")
       .first();
     if (!row) throw new RepoError(503);
-    this._catalogCache = JSON.parse(row.value);
+    this._catalogCache = JSON.parse(row.value).map(withUnitCaveats);
     return this._catalogCache;
   }
 
@@ -286,6 +306,7 @@ export class D1Repository {
     }
     // Validate calendar month
     bounds(month);
+    if (month === "0001-01") throw new RepoError(400);
     const row = await this.db
       .prepare("SELECT items_json FROM private_overview_month WHERE month = ?")
       .bind(month)
@@ -410,41 +431,227 @@ export class D1Repository {
     };
   }
 
-  async compareSeries({ codes, start = null, end = null, align = "exact", normalize = false }) {
+  async compareSeries({
+    codes,
+    start = null,
+    end = null,
+    align = "exact",
+    normalize = false,
+    transform = null,
+    baseMode = "first_valid",
+    basePeriod = null,
+    eomMode = "independent_eom",
+    excludeIncompleteMonth = false,
+  }) {
     if (!["exact", "monthly_eom", "raw_overlay"].includes(align) || typeof normalize !== "boolean") {
       throw new RepoError(400);
     }
+    const effTransform = transform ?? (normalize ? "index100" : "raw");
+    if (!["raw", "delta", "index100"].includes(effTransform)) throw new RepoError(400);
+    if (!["first_valid", "common_first", "custom"].includes(baseMode)) throw new RepoError(400);
+    if (basePeriod !== null && (typeof basePeriod !== "string" || !basePeriod.trim())) throw new RepoError(400);
+    if (baseMode === "custom" && effTransform !== "raw") bounds(basePeriod?.trim());
+    if (!["independent_eom", "last_common_date"].includes(eomMode)) throw new RepoError(400);
+    if (typeof excludeIncompleteMonth !== "boolean") throw new RepoError(400);
+
     const metas = await this._select(codes);
     const seriesMap = await this._loadSeriesMap(codes);
     const warnings = comparisonWarnings(metas);
-    const series = [];
-    const axes = new Map();
 
+    const rawByCode = new Map();
     for (const meta of metas) {
-      const points = filterPoints(seriesMap.get(meta.code) || [], meta, {
-        start,
-        end,
-        monthly: align === "monthly_eom",
-      });
-      if (normalize) {
-        const basePt = points.find((pt) => pt.value !== null && pt.value !== 0);
-        const base = basePt ? basePt.value : null;
-        if (base === null) {
-          warnings.push(`${meta.name} 在所选区间无有效非零基期，标准化结果留空。`);
+      const points = filterPoints(seriesMap.get(meta.code) || [], meta, { start, end, monthly: false });
+      // A month/quarter can overlap the range while its observation is still in the future.
+      rawByCode.set(meta.code, align === "monthly_eom" && end?.length === 10
+        ? points.filter(pt => !pt.obsDate || pt.obsDate <= end) : points);
+    }
+
+    const alignedByCode = new Map();
+    if (align === "monthly_eom") {
+      const firstM = periodOfDate(start === null ? "0001-01-01" : bounds(start)[0], "M");
+      const lastM = periodOfDate(end === null ? "9999-12-31" : bounds(end)[1], "M");
+      const datedCodes = metas.filter((m) => m.frequency === "D" || m.frequency === "W").map((m) => m.code);
+
+      if (eomMode === "last_common_date" && datedCodes.length >= 2) {
+        const byMonthDate = new Map();
+        const allMonths = new Set();
+        for (const code of datedCodes) {
+          const mMap = new Map();
+          for (const pt of rawByCode.get(code)) {
+            if (pt.value === null) continue;
+            const obsDay = pt.obsDate || pt.period;
+            const month = obsDay.slice(0, 7);
+            if (month >= firstM && month <= lastM) {
+              if (!mMap.has(month)) mMap.set(month, new Map());
+              mMap.get(month).set(obsDay, pt);
+              allMonths.add(month);
+            }
+          }
+          byMonthDate.set(code, mMap);
         }
-        for (const pt of points) {
-          pt.value = base !== null && pt.value !== null ? (pt.value / base) * 100 : null;
+        const commonByMonth = new Map();
+        for (const month of [...allMonths].sort()) {
+          let inter = null;
+          for (const code of datedCodes) {
+            const datesSet = new Set(byMonthDate.get(code).get(month)?.keys() || []);
+            if (inter === null) inter = datesSet;
+            else {
+              for (const d of inter) {
+                if (!datesSet.has(d)) inter.delete(d);
+              }
+            }
+          }
+          if (inter && inter.size > 0) {
+            commonByMonth.set(month, [...inter].sort().at(-1));
+          }
+        }
+        for (const meta of metas) {
+          if (datedCodes.includes(meta.code)) {
+            const pts = [];
+            for (const [month, day] of commonByMonth.entries()) {
+              const src = byMonthDate.get(meta.code).get(month).get(day);
+              pts.push({ ...src, period: month, obsDate: day });
+            }
+            alignedByCode.set(meta.code, pts);
+          } else {
+            alignedByCode.set(meta.code, toMonthly(rawByCode.get(meta.code), meta.frequency, firstM, lastM));
+          }
+        }
+      } else {
+        for (const meta of metas) {
+          alignedByCode.set(meta.code, toMonthly(rawByCode.get(meta.code), meta.frequency, firstM, lastM));
         }
       }
+
+      if (excludeIncompleteMonth) {
+        let removedPartial = false;
+        for (const [code, pts] of alignedByCode.entries()) {
+          const filtered = pts.filter((pt) => !isPartialMonth(pt.period, start, end));
+          if (filtered.length !== pts.length) removedPartial = true;
+          alignedByCode.set(code, filtered);
+        }
+        if (removedPartial) {
+          warnings.push("已按设定排除受起止日期月中截断的未完整月。");
+        }
+      }
+    } else {
+      for (const meta of metas) {
+        alignedByCode.set(meta.code, rawByCode.get(meta.code).map((pt) => ({ ...pt })));
+      }
+    }
+
+    let commonPeriod = null;
+    if ((effTransform === "delta" || effTransform === "index100") && baseMode === "common_first") {
+      let inter = null;
+      for (const meta of metas) {
+        const s = new Set(alignedByCode.get(meta.code).filter((pt) => pt.value !== null).map((pt) => pt.period));
+        if (inter === null) inter = s;
+        else {
+          for (const p of inter) if (!s.has(p)) inter.delete(p);
+        }
+      }
+      if (inter && inter.size > 0) {
+        commonPeriod = [...inter].sort((a, b) => {
+          const ba = bounds(a)[0];
+          const bb = bounds(b)[0];
+          if (ba !== bb) return ba < bb ? -1 : 1;
+          return a < b ? -1 : a > b ? 1 : 0;
+        })[0];
+      } else {
+        warnings.push("所选序列在当前区间内没有共同有效基期，请调整区间或改选逐列首期。");
+      }
+    }
+
+    const columnMeta = {};
+    const series = [];
+    const axes = new Map();
+    const obsDateAxes = new Map();
+
+    for (const meta of metas) {
+      const points = alignedByCode.get(meta.code).map((pt) => ({ ...pt }));
+      const byPeriod = new Map(points.map((pt) => [pt.period, pt.value]));
+      let reqBase = null;
+      if (effTransform === "delta" || effTransform === "index100") {
+        if (baseMode === "custom" && basePeriod) {
+          reqBase = basePeriod.trim();
+        } else if (baseMode === "common_first") {
+          reqBase = commonPeriod;
+        } else {
+          reqBase = points.find((pt) => pt.value !== null)?.period ?? null;
+        }
+      }
+
+      const baseVal = reqBase !== null && byPeriod.has(reqBase) ? byPeriod.get(reqBase) : null;
+      const suggested = points.find((pt) => pt.value !== null && pt.value !== 0)?.period ?? null;
+      let status = "ok";
+      let directionFlipped = false;
+      let effBasePeriod = baseVal !== null ? reqBase : null;
+      let displayUnit = meta.unit;
+
+      if (effTransform === "delta") {
+        displayUnit = deltaUnit(meta.unit);
+        if (baseVal === null) {
+          status = "missing_base";
+          warnings.push(`${meta.name} 在指定基准期无有效观测，较基期变化留空。`);
+          for (const pt of points) pt.value = null;
+        } else {
+          for (const pt of points) pt.value = pt.value !== null ? pt.value - baseVal : null;
+        }
+      } else if (effTransform === "index100") {
+        displayUnit = "基期=100";
+        if (baseVal === null) {
+          status = "missing_base";
+          warnings.push(`${meta.name} 在基准期无有效观测，基期=100 留空。`);
+          for (const pt of points) pt.value = null;
+        } else if (baseVal === 0) {
+          status = "zero_base";
+          effBasePeriod = null;
+          const hint = suggested ? `（如 ${suggested}）` : "";
+          warnings.push(
+            `${meta.name} 在基准期 ${reqBase} 数值为 0，无法作基期=100 分母（已禁止静默更换基期）；请改用「较基期变化」或显式改选非零基准期${hint}。`,
+          );
+          for (const pt of points) pt.value = null;
+        } else {
+          if (baseVal < 0) {
+            status = "negative_base";
+            directionFlipped = true;
+            warnings.push(
+              `${meta.name} 基准期 ${reqBase} 为负值（${baseVal}），按基期=100 比值换算会翻转全部涨跌方向；对利差、增速等可过零序列，建议改用「较基期变化」以保留原始方向与单位。`,
+            );
+          }
+          for (const pt of points) {
+            pt.value = pt.value === null || pt.value === 0 ? pt.value : (pt.value / baseVal) * 100;
+          }
+        }
+      }
+
+      columnMeta[meta.code] = {
+        basePeriod: effBasePeriod,
+        baseValue: baseVal,
+        requestedBasePeriod: reqBase,
+        status,
+        directionFlipped,
+        suggestedBasePeriod: status === "zero_base" ? suggested : null,
+        originalUnit: meta.unit,
+        displayUnit,
+        transform: effTransform,
+      };
       series.push({ meta, observations: points });
       if (align !== "raw_overlay") {
         const axis = new Map();
-        for (const pt of points) axis.set(pt.period, pt.value);
+        const oAxis = new Map();
+        for (const pt of points) {
+          axis.set(pt.period, pt.value);
+          oAxis.set(pt.period, pt.obsDate || (["D", "W"].includes(meta.frequency) ? pt.period : null));
+        }
         axes.set(meta.code, axis);
+        obsDateAxes.set(meta.code, oAxis);
       }
     }
 
     const rows = [];
+    let hasDateMismatch = false;
+    let hasPartialMonth = false;
     if (axes.size > 0) {
       const periodSet = new Set();
       for (const axis of axes.values()) {
@@ -458,10 +665,20 @@ export class D1Repository {
       });
       for (const period of periods) {
         const values = {};
+        const obsDates = {};
+        const distinctDates = new Set();
         for (const [k, axis] of axes.entries()) {
           values[k] = axis.has(period) ? axis.get(period) : null;
+          const d = obsDateAxes.get(k)?.get(period) ?? null;
+          obsDates[k] = d;
+          if (d) distinctDates.add(d);
         }
-        rows.push({ period, values });
+        const dateMismatch = align === "monthly_eom" && distinctDates.size > 1;
+        if (dateMismatch) hasDateMismatch = true;
+        const partial = align === "monthly_eom" && isPartialMonth(period, start, end);
+        if (partial) hasPartialMonth = true;
+        const asOf = distinctDates.size > 0 ? [...distinctDates].sort().at(-1) : null;
+        rows.push({ period, values, obsDates, asOf, partial, dateMismatch });
       }
       const hasFullOverlap = rows.some((r) => Object.values(r.values).every((v) => v !== null));
       if (!hasFullOverlap) {
@@ -472,7 +689,27 @@ export class D1Repository {
         }
       }
     }
-    return { align, normalized: normalize, series, rows, warnings };
+    if (hasDateMismatch && eomMode === "independent_eom") {
+      warnings.push(
+        "部分月份各列实际观测末日不同（详见各列日期标注）；派生同日利差仍按最后共同交易日计算，不会用不同日期末值相减覆盖，可切换「最后共同日」对照。",
+      );
+    }
+    if (hasPartialMonth && !excludeIncompleteMonth) {
+      warnings.push("区间包含月中截断的未完整月（表中已标注最后观测日与「未完整月」），可勾选「排除未完整月」。");
+    }
+
+    return {
+      align,
+      normalized: effTransform === "index100",
+      transform: effTransform,
+      baseMode,
+      eomMode,
+      excludeIncompleteMonth,
+      columnMeta,
+      series,
+      rows,
+      warnings,
+    };
   }
 
   async getTopicBundle(topicId) {
@@ -487,8 +724,23 @@ export class D1Repository {
     return buildBundle(topicId, items, readPoints);
   }
 
-  async exportSeriesCsv({ codes, start = null, end = null, align = "exact" }) {
-    const result = await this.compareSeries({ codes, start, end, align, normalize: false });
+  async exportSeriesCsv({
+    codes,
+    start = null,
+    end = null,
+    align = "exact",
+    eomMode = "independent_eom",
+    excludeIncompleteMonth = false,
+  }) {
+    const result = await this.compareSeries({
+      codes,
+      start,
+      end,
+      align,
+      normalize: false,
+      eomMode,
+      excludeIncompleteMonth,
+    });
     const columns = result.series.map((entry) => ({
       code: entry.meta.code,
       frequency: entry.meta.frequency,
@@ -499,6 +751,8 @@ export class D1Repository {
       sourceKind: "private",
       point_in_time_ready: 0,
       align,
+      eomMode,
+      excludeIncompleteMonth,
       columns,
       warnings: result.warnings,
     };

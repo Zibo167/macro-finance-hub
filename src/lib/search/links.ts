@@ -51,12 +51,12 @@ export const tasks = ["adf", "arima", "garch", "coint_var"] as const satisfies r
 const ALLOWED_DATA_KEYS = new Set([
   "source", "dataset", "version", "start", "end", "spread", "unit", "aggregation", "definition", "asOf",
 ]);
-const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const QUARTER_RE = /^\d{4}-Q[1-4]$/;
+const MONTH_RE = /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/;
+const QUARTER_RE = /^(?!0000)\d{4}-Q[1-4]$/;
 const VERSION_RE = /^[a-zA-Z0-9._-]{2,48}$/;
 
 function isValidIsoDay(value: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value)
+  return /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)
     && Number.isFinite(Date.parse(value))
     && new Date(value + "T00:00:00Z").toISOString().slice(0, 10) === value;
 }
@@ -135,9 +135,6 @@ export function parseDataUrlState(query: Query): DataUrlParseResult {
     if (spread && !spread.every(key => meta.columns.some(column => column.key === key))) {
       return { status: "invalid", reason: "差值列名不属于当前教学模拟数据集。" };
     }
-    if (rawPair === "us_2y,us_10y") {
-      return { status: "invalid", reason: "美债利差直达链接需使用标准方向 10Y−2Y。" };
-    }
     const freq = meta.frequency === "quarterly" ? "quarterly" : "monthly";
     if ((start !== undefined && !isValidPeriod(start, freq)) || (end !== undefined && !isValidPeriod(end, freq))) {
       return { status: "invalid", reason: "起止日期格式与数据集频率不匹配。" };
@@ -159,8 +156,8 @@ export function parseDataUrlState(query: Query): DataUrlParseResult {
     if (definition !== undefined || asOf !== undefined) {
       return { status: "invalid", reason: "美债历史观测不支持中国货币口径参数（definition / asOf）。" };
     }
-    if (spread && rawPair !== "ust_10y_pct,ust_2y_pct") {
-      return { status: "invalid", reason: "美债历史观测直达链接仅支持 ust_10y_pct,ust_2y_pct 方向。" };
+    if (spread && rawPair !== "ust_10y_pct,ust_2y_pct" && rawPair !== "ust_2y_pct,ust_10y_pct") {
+      return { status: "invalid", reason: "美债历史观测直达链接仅支持 ust_10y_pct 与 ust_2y_pct 的有序组合。" };
     }
     if (unit !== undefined && unit !== "bp") {
       return { status: "invalid", reason: "美债期限利差单位仅支持 bp。" };
@@ -187,8 +184,8 @@ export function parseDataUrlState(query: Query): DataUrlParseResult {
     if (aggregation !== undefined) {
       return { status: "invalid", reason: "中国货币版本试点不支持 aggregation 参数。" };
     }
-    if (spread && rawPair !== "cn_m1_yoy,cn_m2_yoy") {
-      return { status: "invalid", reason: "中国货币试点直达链接仅支持 cn_m1_yoy,cn_m2_yoy。" };
+    if (spread && rawPair !== "cn_m1_yoy,cn_m2_yoy" && rawPair !== "cn_m2_yoy,cn_m1_yoy") {
+      return { status: "invalid", reason: "中国货币试点直达链接仅支持 cn_m1_yoy 与 cn_m2_yoy 的有序组合。" };
     }
     if (definition !== undefined && definition !== "legacy" && definition !== "m1_2025") {
       return { status: "invalid", reason: `不支持的 M1 口径「${definition}」。` };

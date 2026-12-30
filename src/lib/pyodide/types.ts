@@ -1,5 +1,5 @@
 import type { MetricMetadata } from "../quant/metadata";
-import type { GapStrategy, PreparedTimeSeries, TimeInterval } from "../quant/timeIndex";
+import type { CalendarOptions, GapStrategy, PreparedTimeSeries, TimeInterval } from "../quant/timeIndex";
 
 export type Task = "adf" | "arima" | "garch" | "coint_var";
 export type Regression = "c" | "ct" | "n";
@@ -17,6 +17,7 @@ export type ModelData = {
   metadata?: MetricMetadata;
   sourceWasUnsorted?: boolean;
   gapStrategy?: GapStrategy;
+  calendar?: CalendarOptions;
 };
 
 export type AdfSettings = { regression: Regression; autolag: Autolag; lag: number };

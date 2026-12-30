@@ -108,15 +108,21 @@ describe("D2 直达参数校验", () => {
     const us = "?source=official&dataset=us_treasury_history";
     const cn = "?source=official&dataset=cn_monetary_vintages";
     expect(parseDataQuery(us + "&aggregation=mean")).toMatchObject({ aggregation: "mean" });
-    expect(parseDataQuery(cn + "&definition=legacy&asOf=2025-02-14")).toMatchObject({
-      definition: "legacy", asOf: "2025-02-14",
+    expect(parseDataQuery(us + "&spread=ust_2y_pct,ust_10y_pct&aggregation=mean")).toMatchObject({
+      spread: ["ust_2y_pct", "ust_10y_pct"], aggregation: "mean",
+    });
+    expect(parseDataQuery(cn + "&spread=cn_m2_yoy,cn_m1_yoy&definition=legacy&asOf=2025-02-14")).toMatchObject({
+      spread: ["cn_m2_yoy", "cn_m1_yoy"], definition: "legacy", asOf: "2025-02-14",
+    });
+    expect(parseDataQuery("?source=simulation&dataset=us_cn_rates_fx_monthly&spread=us_2y,us_10y")).toMatchObject({
+      spread: ["us_2y", "us_10y"],
     });
     for (const invalid of [
-      us + "&aggregation=sum", us + "&spread=ust_2y_pct,ust_10y_pct", cn + "&aggregation=mean",
+      us + "&aggregation=sum", us + "&spread=ust_10y_pct,unknown_col", cn + "&aggregation=mean",
       cn + "&definition=standard", cn + "&asOf=2025-02-29", cn + "&source=simulation",
       "?source=simulation&dataset=us_treasury_history", "?source=official&dataset=china_credit_macro_monthly",
       "?source=upload&dataset=secret", "?source=simulation&dataset=us_cn_rates_fx_monthly&spread=x,x",
-      "?source=simulation&dataset=us_cn_rates_fx_monthly&spread=us_2y,us_10y",
+      "?source=simulation&dataset=us_cn_rates_fx_monthly&spread=us_2y,not_a_col",
     ]) expect(parseDataQuery(invalid)).toBeNull();
   });
 });

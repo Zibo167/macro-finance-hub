@@ -10,14 +10,17 @@ import {
 } from "@/lib/private/client";
 import { privateTopics, type PrivateTopicId } from "@/lib/private/topics";
 import type {
-  PrivateAlignment, PrivateComparisonResult, PrivateHealth, PrivateOwnerSession, PrivateSeriesDetail,
+  PrivateAlignment, PrivateBaseMode, PrivateComparisonResult, PrivateEomMode, PrivateHealth,
+  PrivateOwnerSession, PrivateSeriesDetail, PrivateTransformMode,
 } from "@/lib/private/types";
-import { toPrivateWorkbenchSource, type PrivateWorkbenchSource } from "@/lib/private/workbenchAdapter";
+import {
+  toPrivateWorkbenchSource, type PrivateWorkbenchOrigin, type PrivateWorkbenchSource,
+} from "@/lib/private/workbenchAdapter";
 import { PrivateLoginGate } from "./PrivateLoginGate";
 import { PrivateOverviewPanel } from "./PrivateOverviewPanel";
 import { PrivateTopicPanel } from "./PrivateTopicPanel";
 import { PrivateSeriesDetailPanel } from "./PrivateSeriesDetail";
-import { PrivateComparePanel } from "./PrivateComparePanel";
+import { PrivateComparePanel, type PrivateCompareState } from "./PrivateComparePanel";
 import { PrivateEconometricsPanel } from "./PrivateEconometricsPanel";
 import { PrivateCyclePanel } from "./PrivateCyclePanel";
 import { PrivateSecurityPanel } from "./PrivateSecurityPanel";
@@ -27,6 +30,22 @@ const broadcastChannelName = "private-workspace-lock";
 const storageSignalKey = "macro-private-visibility-signal";
 
 type WorkspaceSection = PrivateTopicId | "security";
+
+function defaultCompareState(): PrivateCompareState {
+  return {
+    codes: [],
+    align: "monthly_eom",
+    transform: "raw",
+    baseMode: "first_valid",
+    basePeriod: "",
+    eomMode: "independent_eom",
+    excludeIncompleteMonth: false,
+    draftStart: "",
+    draftEnd: "",
+    appliedStart: undefined,
+    appliedEnd: undefined,
+  };
+}
 
 export function PrivateWorkspace() {
   const [checking, setChecking] = useState(true);
@@ -39,8 +58,7 @@ export function PrivateWorkspace() {
   const [notice, setNotice] = useState("");
   const [activeSection, setActiveSection] = useState<WorkspaceSection>("overview");
   const [detailCode, setDetailCode] = useState<string | null>(null);
-  const [compareCodes, setCompareCodes] = useState<string[]>([]);
-  const [compareAlign, setCompareAlign] = useState<PrivateAlignment>("monthly_eom");
+  const [compareState, setCompareState] = useState<PrivateCompareState>(defaultCompareState);
   const [modelSource, setModelSource] = useState<PrivateWorkbenchSource | null>(null);
   const [actionError, setActionError] = useState("");
 
@@ -73,8 +91,7 @@ export function PrivateWorkspace() {
     clearPrivateClientState();
     setSession(null);
     setDetailCode(null);
-    setCompareCodes([]);
-    setCompareAlign("monthly_eom");
+    setCompareState(defaultCompareState());
     setModelSource(null);
     setActiveSection("overview");
     setActionError("");
@@ -136,7 +153,6 @@ export function PrivateWorkspace() {
 
   useEffect(() => {
     void probeService();
-    // Clear the document before it can enter the browser's back/forward cache.
     const hide = (message = "页面已上锁，请重新登录。") => flushSync(() => {
       wipePrivateUiState(message);
       setChecking(false);
@@ -162,7 +178,6 @@ export function PrivateWorkspace() {
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pageshow", onPageShow);
     window.addEventListener("storage", onStorage);
-    // Only an invalidation signal crosses tabs, never account or research data.
     if (typeof BroadcastChannel !== "undefined") {
       const channel = new BroadcastChannel(broadcastChannelName);
       tabs.current = channel;
@@ -187,7 +202,6 @@ export function PrivateWorkspace() {
   }, []);
 
   const handleLockAndLogout = useCallback(async (message = "已安全上锁退出，私人工作台状态已清除。") => {
-    // Capture the current CSRF token and cancel reads before discarding the UI.
     const pending = logoutPrivate();
     setLogoutUnconfirmed(true);
     wipePrivateUiState("本页已上锁，正在撤销会话。");
@@ -258,7 +272,6 @@ export function PrivateWorkspace() {
     });
   }, [announceTabs, wipePrivateUiState]);
 
-  // Enforce idle & absolute timeout locally in addition to server-side checks.
   useEffect(() => {
     if (!session) return;
     const absoluteEnd = sessionStartRef.current + 1000 * Math.min(
@@ -318,29 +331,53 @@ export function PrivateWorkspace() {
 
   function handleAddCompare(code: string) {
     switchSection("comparison");
-    setCompareCodes(prev => (prev.includes(code) || prev.length >= 8 ? prev : [...prev, code]));
+    setCompareState(prev => (
+      prev.codes.includes(code) || prev.codes.length >= 8
+        ? prev
+        : { ...prev, codes: [...prev.codes, code] }
+    ));
   }
 
   function handleLaunchComparison(codes: string[], align: PrivateAlignment) {
     switchSection("comparison");
-    setCompareCodes(codes.slice(0, 8));
-    setCompareAlign(align);
+    setCompareState(prev => ({
+      ...prev,
+      codes: codes.slice(0, 8),
+      align,
+    }));
   }
 
-  function handleSendDetailToModel(detail: PrivateSeriesDetail) {
+  function handleSendDetailToModel(
+    detail: PrivateSeriesDetail,
+    range?: { start?: string; end?: string },
+  ) {
     try {
       setActionError("");
-      setModelSource(toPrivateWorkbenchSource(detail));
+      setModelSource(toPrivateWorkbenchSource(detail, undefined, {
+        kind: "detail",
+        start: range?.start,
+        end: range?.end,
+      }));
       switchSection("econometrics");
     } catch (caught) {
       setActionError(caught instanceof Error ? caught.message : "无法送入计量工作台。");
     }
   }
 
-  function handleSendComparisonToModel(comparison: PrivateComparisonResult, overlayCode?: string) {
+  function handleSendComparisonToModel(
+    comparison: PrivateComparisonResult,
+    overlayCode?: string,
+    context?: Partial<Pick<
+      PrivateWorkbenchOrigin,
+      "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
+    >>,
+  ) {
     try {
       setActionError("");
-      setModelSource(toPrivateWorkbenchSource(comparison, overlayCode));
+      setModelSource(toPrivateWorkbenchSource(comparison, overlayCode, {
+        kind: overlayCode ? "overlay" : "comparison",
+        ...context,
+      }));
       switchSection("econometrics");
     } catch (caught) {
       setActionError(caught instanceof Error ? caught.message : "无法将当前对比数据送入计量工作台。");
@@ -506,10 +543,11 @@ export function PrivateWorkspace() {
 
           {activeSection === "comparison" && (
             <PrivateComparePanel
-              codes={compareCodes}
-              align={compareAlign}
-              onChangeCodes={codes => { setActionError(""); setCompareCodes(codes); }}
-              onChangeAlign={align => { setActionError(""); setCompareAlign(align); }}
+              state={compareState}
+              onChangeState={updater => {
+                setActionError("");
+                setCompareState(prev => (typeof updater === "function" ? updater(prev) : updater));
+              }}
               onSendModel={handleSendComparisonToModel}
               onAuthFailure={handleAuthFailure}
               onActivity={markActivity}
@@ -520,6 +558,7 @@ export function PrivateWorkspace() {
             <PrivateEconometricsPanel
               source={modelSource}
               onSetSource={setModelSource}
+              onReturnComparison={compareState.codes.length > 0 ? () => switchSection("comparison") : undefined}
               onAuthFailure={handleAuthFailure}
               onActivity={markActivity}
             />

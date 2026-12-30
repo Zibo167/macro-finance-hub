@@ -365,10 +365,23 @@ export function fetchPrivateSeries(
 }
 
 export async function comparePrivateSeries(
-  { codes, start, end, align, normalize }: PrivateComparisonRequest, signal?: AbortSignal,
+  {
+    codes, start, end, align, normalize, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth,
+  }: PrivateComparisonRequest,
+  signal?: AbortSignal,
 ) {
+  const body: Record<string, unknown> = { codes };
+  if (start !== undefined) body.start = start;
+  if (end !== undefined) body.end = end;
+  if (align !== undefined) body.align = align;
+  if (normalize !== undefined) body.normalize = normalize;
+  if (transform !== undefined) body.transform = transform;
+  if (baseMode !== undefined) body.baseMode = baseMode;
+  if (basePeriod !== undefined) body.basePeriod = basePeriod;
+  if (eomMode !== undefined) body.eomMode = eomMode;
+  if (excludeIncompleteMonth !== undefined) body.excludeIncompleteMonth = excludeIncompleteMonth;
   return json("/compare", privateContract.comparison, signal, {
-    csrf: ownerToken(), body: { codes, start, end, align, normalize },
+    csrf: ownerToken(), body,
   });
 }
 
@@ -377,10 +390,16 @@ export function fetchPrivateTopic(topic: PrivateTopicId, signal?: AbortSignal) {
 }
 
 export async function exportPrivateCsv(
-  { codes, start, end, align }: PrivateExportRequest, signal?: AbortSignal,
+  { codes, start, end, align, eomMode, excludeIncompleteMonth }: PrivateExportRequest, signal?: AbortSignal,
 ) {
+  const body: Record<string, unknown> = { codes };
+  if (start !== undefined) body.start = start;
+  if (end !== undefined) body.end = end;
+  if (align !== undefined) body.align = align;
+  if (eomMode !== undefined) body.eomMode = eomMode;
+  if (excludeIncompleteMonth !== undefined) body.excludeIncompleteMonth = excludeIncompleteMonth;
   return request("/export", async response => {
     if (!/^text\/csv(?:;|$)/i.test(response.headers.get("Content-Type") ?? "")) throw new Error();
     return response.blob();
-  }, signal, { csrf: ownerToken(), body: { codes, start, end, align } });
+  }, signal, { csrf: ownerToken(), body });
 }

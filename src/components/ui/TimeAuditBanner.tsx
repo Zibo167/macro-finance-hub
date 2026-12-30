@@ -5,6 +5,8 @@ export const frequencyLabels = {
   annual: "年度",
   quarterly: "季度",
   monthly: "月度",
+  weekly: "统计周",
+  market_day: "交易日",
   daily: "自然日",
 } as const;
 
@@ -63,7 +65,15 @@ export function TimeAuditBanner({
         <span>清洗后：{audit.after.start ?? "—"} 至 {audit.after.end ?? "—"}（{audit.after.count} 期，中间断点 {audit.after.gapCount}）</span>
         {hasTrim && <span>首尾裁剪：首端 {audit.trimmedStart} 期 / 末端 {audit.trimmedEnd} 期</span>}
         {audit.alignmentLoss > 0 && <span>{columns.length > 1 ? "多列对齐剔除" : "本列缺失剔除"}：{audit.alignmentLoss} 行</span>}
+        {audit.structuralEmptyMonths !== undefined && audit.structuralEmptyMonths > 0 && (
+          <span>结构性非季末空月：{audit.structuralEmptyMonths} 个（非漏报）</span>
+        )}
+        {audit.dateOffsetCount !== undefined && audit.dateOffsetCount > 0 && (
+          <span>周内节假日偏移：{audit.dateOffsetCount} 期</span>
+        )}
       </div>
+      {audit.calendarNote && <p className="audit-note">{audit.calendarNote}</p>}
+      {audit.mixedQuarterMonthlyBlock && <p className="audit-note"><strong>混频拦截：</strong>{audit.mixedQuarterMonthlyBlock}</p>}
       {audit.wasUnsorted && (
         <p className="audit-note">检测到原始文件日期乱序，已自动按日历升序排列并同步记录于口径元数据。</p>
       )}

@@ -98,7 +98,9 @@ def annotate(meta, watch):
     }
     notes = [RETROSPECTIVE]
     if not meta["unit"]:
-        notes.append("源目录单位留空，需核实口径。")
+        notes.append("源目录单位留空（指数类请按原始来源核对单位与基期，不猜测覆盖原定义）。")
+    if re.search(r"pmi|采购经理", label) and meta["unit"] == "%":
+        notes.append("源目录原标为 %，PMI 实为扩散指数（50 为荣枯线，概览页按指数点展示），保留原目录定义不直接覆盖。")
     if re.search(r"累计|ytd|fiscalgrowth", label):
         notes.append("累计同比不可直接相减推算单月同比。")
     if re.search("m1", label):

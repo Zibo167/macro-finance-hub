@@ -97,10 +97,15 @@ class QueryTests(unittest.TestCase):
             stats = repo.get_series_detail("cn_gov_5y", end="2000")["stats"]
             self.assertEqual(stats, dict(count=4, validCount=3, latest=4, prev=2, min=0, max=4,
                                          mean=2, stdDev=2, p25=1, median=2, p75=3, latestPercentile=100))
-            monthly = repo.compare_series(["cn_gov_5y"], end="2000", align="monthly_eom", normalize=True)
+            zero = repo.compare_series(["cn_gov_5y"], end="2000", align="monthly_eom", normalize=True)
+            self.assertEqual(zero["columnMeta"]["cn_gov_5y"]["status"], "zero_base")
+            self.assertEqual([r["values"]["cn_gov_5y"] for r in zero["rows"]], [None, None])
+            monthly = repo.compare_series(["cn_gov_5y"], end="2000", align="monthly_eom", normalize=True,
+                                          baseMode="custom", basePeriod="2000-03")
             self.assertEqual([r["values"]["cn_gov_5y"] for r in monthly["rows"]], [0, 100])
             self.assertEqual(monthly["series"][0]["observations"][0]["obsDate"], "2000-01-03")
-            native = repo.compare_series(["cn_gov_5y"], end="2000", normalize=True)
+            native = repo.compare_series(["cn_gov_5y"], end="2000", normalize=True,
+                                         baseMode="custom", basePeriod="2000-03-10")
             self.assertEqual([r["values"]["cn_gov_5y"] for r in native["rows"]], [0, None, 100, 200])
 
     def test_alignment_never_carries_over_an_observation(self):

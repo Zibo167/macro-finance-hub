@@ -1,4 +1,5 @@
-import type { PrivateFrequency } from "@/lib/private/types";
+import type { PrivateFrequency, PrivateTransformMode } from "@/lib/private/types";
+import { periodBounds } from "@/lib/quant/timeIndex";
 
 export const frequencyLabels: Record<PrivateFrequency, string> = {
   D: "日频",
@@ -13,6 +14,47 @@ export const alignmentLabels = {
   raw_overlay: "保留各自独立时间轴（不强行对齐）",
 } as const;
 
+export const transformLabels: Record<PrivateTransformMode, string> = {
+  raw: "原值",
+  delta: "较基期变化",
+  index100: "基期 = 100",
+};
+
+// Public CSV parsing also permits abbreviated labels. The private API requires ISO labels.
+export function isPrivatePeriod(label: string) {
+  if (!/^\d{4}(?:-(?:Q[1-4]|\d{2}(?:-\d{2})?))?$/.test(label)) return false;
+  try {
+    periodBounds(label);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Validate user-entered private date range before triggering any network call. */
+export function validatePrivateDateRange(startRaw: string, endRaw: string): {
+  valid: boolean;
+  start?: string;
+  end?: string;
+  error: string;
+} {
+  const start = startRaw.trim() || undefined;
+  const end = endRaw.trim() || undefined;
+  if (start && !isPrivatePeriod(start)) {
+    return { valid: false, error: `起始期「${start}」格式无效，请使用 YYYY、YYYY-MM、YYYY-Q1 或 YYYY-MM-DD。` };
+  }
+  if (end && !isPrivatePeriod(end)) {
+    return { valid: false, error: `结束期「${end}」格式无效，请使用 YYYY、YYYY-MM、YYYY-Q1 或 YYYY-MM-DD。` };
+  }
+  if (start && end && periodBounds(start).start > periodBounds(end).end) {
+    return {
+      valid: false,
+      error: `起始期不能晚于结束期（当前输入：${start} 晚于 ${end}），请修正后重试。`,
+    };
+  }
+  return { valid: true, start, end, error: "" };
+}
+
 /** Preserve zero values explicitly; only null/undefined/NaN become an em-dash. */
 export function formatPrivateNumber(value: number | null | undefined, maxDecimals = 4): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
@@ -21,7 +63,8 @@ export function formatPrivateNumber(value: number | null | undefined, maxDecimal
   if (abs >= 1e7) {
     return value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
   }
-  return value.toLocaleString("zh-CN", { maximumFractionDigits: maxDecimals });
+  const formatted = value.toLocaleString("zh-CN", { maximumFractionDigits: maxDecimals });
+  return formatted === "-0" ? "0" : formatted;
 }
 
 export function formatPercentile(value: number | null | undefined): string {

@@ -11,6 +11,9 @@ const count = z.number().int().nonnegative();
 const text = z.string();
 const frequency = z.enum(["D", "W", "M", "Q"]);
 const align = z.enum(["exact", "monthly_eom", "raw_overlay"]);
+const transformMode = z.enum(["raw", "delta", "index100"]);
+const baseMode = z.enum(["first_valid", "common_first", "custom"]);
+const eomMode = z.enum(["independent_eom", "last_common_date"]);
 const topic = z.custom<PrivateTopicId>(id => privateTopics.some(item => item.id === id));
 const ready = z.literal(false);
 
@@ -59,9 +62,35 @@ const series = z.object({ meta, observations: observation.array() });
 const detail = series.extend({
   gaps: z.object({ gapSlots: count, missingPeriods: text.array() }), stats,
 });
+const columnTransformMeta = z.object({
+  basePeriod: text.nullable(),
+  baseValue: value,
+  requestedBasePeriod: text.nullable(),
+  status: z.enum(["ok", "zero_base", "negative_base", "missing_base"]),
+  directionFlipped: z.boolean(),
+  suggestedBasePeriod: text.nullable(),
+  originalUnit: text,
+  displayUnit: text,
+  transform: transformMode,
+});
 const comparison = z.object({
-  align, normalized: z.boolean(), series: series.array().min(1).max(8),
-  rows: z.array(z.object({ period: text, values: z.record(value) })), warnings: text.array(),
+  align,
+  normalized: z.boolean(),
+  transform: transformMode.optional(),
+  baseMode: baseMode.optional(),
+  eomMode: eomMode.optional(),
+  excludeIncompleteMonth: z.boolean().optional(),
+  columnMeta: z.record(columnTransformMeta).optional(),
+  series: series.array().min(1).max(8),
+  rows: z.array(z.object({
+    period: text,
+    values: z.record(value),
+    obsDates: z.record(text.nullable()).optional(),
+    asOf: text.nullable().optional(),
+    partial: z.boolean().optional(),
+    dateMismatch: z.boolean().optional(),
+  })),
+  warnings: text.array(),
 });
 
 const card = z.object({
@@ -117,8 +146,22 @@ export type PrivateSeriesDetail = z.infer<typeof detail>;
 export type PrivateRange = { start?: string; end?: string };
 export type PrivateSeriesOptions = PrivateRange & { limit?: number };
 export type PrivateAlignment = z.infer<typeof align>;
-export type PrivateExportRequest = PrivateRange & { codes: readonly string[]; align?: PrivateAlignment };
-export type PrivateComparisonRequest = PrivateExportRequest & { normalize?: boolean };
+export type PrivateTransformMode = z.infer<typeof transformMode>;
+export type PrivateBaseMode = z.infer<typeof baseMode>;
+export type PrivateEomMode = z.infer<typeof eomMode>;
+export type PrivateColumnTransformMeta = z.infer<typeof columnTransformMeta>;
+export type PrivateExportRequest = PrivateRange & {
+  codes: readonly string[];
+  align?: PrivateAlignment;
+  eomMode?: PrivateEomMode;
+  excludeIncompleteMonth?: boolean;
+};
+export type PrivateComparisonRequest = PrivateExportRequest & {
+  normalize?: boolean;
+  transform?: PrivateTransformMode;
+  baseMode?: PrivateBaseMode;
+  basePeriod?: string;
+};
 export type PrivateComparisonResult = z.infer<typeof comparison>;
 export type PrivateTopicCard = z.infer<typeof card>;
 export type PrivateBusinessCycle = z.infer<typeof cycle>;

@@ -140,7 +140,7 @@ function validCredentialFields(params, required) {
   return true;
 }
 
-async function readJsonBody(request) {
+async function readJsonBody(request, route) {
   if (request.headers.get("Content-Encoding")) throw new AuthError(400);
   const ct = request.headers.get("Content-Type") || "";
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(ct.trim())) {
@@ -167,6 +167,12 @@ async function readJsonBody(request) {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new AuthError(400);
+  }
+  if (route === "/compare" || route === "/export") {
+    // These bodies are flat, with a string array for codes. JSON.parse alone
+    // silently keeps the last duplicate field, unlike the Python gateway.
+    const fields = text.replace(/"(?:[^"\\]|\\.)*"/g, "").split(":").length - 1;
+    if (fields !== Object.keys(parsed).length) throw new AuthError(400);
   }
   return parsed;
 }
@@ -199,11 +205,16 @@ async function runQuery(repo, route, params) {
     return repo.getTopicBundle(params.topic);
   }
   if (route === "/compare" || route === "/export") {
-    const allowed = new Set(["codes", "start", "end", "align"]);
-    if (route === "/compare") allowed.add("normalize");
+    const allowed = new Set(["codes", "start", "end", "align", "eomMode", "excludeIncompleteMonth"]);
+    if (route === "/compare") {
+      allowed.add("normalize");
+      allowed.add("transform");
+      allowed.add("baseMode");
+      allowed.add("basePeriod");
+    }
     checkFields(params, allowed, ["codes"]);
-    const { codes, start, end, align } = params;
-    const normalize = params.normalize ?? false;
+    const { codes, start, end, align, transform, baseMode, basePeriod, eomMode } = params;
+    const { normalize = false, excludeIncompleteMonth = false } = params;
     if (
       !Array.isArray(codes) ||
       codes.length < 1 ||
@@ -213,14 +224,37 @@ async function runQuery(repo, route, params) {
       (start !== undefined && typeof start !== "string") ||
       (end !== undefined && typeof end !== "string") ||
       (align !== undefined && typeof align !== "string") ||
-      typeof normalize !== "boolean"
+      (transform !== undefined && typeof transform !== "string") ||
+      (baseMode !== undefined && typeof baseMode !== "string") ||
+      (basePeriod !== undefined && typeof basePeriod !== "string") ||
+      (eomMode !== undefined && typeof eomMode !== "string") ||
+      typeof normalize !== "boolean" ||
+      typeof excludeIncompleteMonth !== "boolean"
     ) {
       throw new AuthError(400);
     }
     if (route === "/export") {
-      return repo.exportSeriesCsv({ codes, start: start ?? null, end: end ?? null, align: align ?? "exact" });
+      return repo.exportSeriesCsv({
+        codes,
+        start: start ?? null,
+        end: end ?? null,
+        align: align ?? "exact",
+        eomMode: eomMode ?? "independent_eom",
+        excludeIncompleteMonth,
+      });
     }
-    return repo.compareSeries({ codes, start: start ?? null, end: end ?? null, align: align ?? "exact", normalize });
+    return repo.compareSeries({
+      codes,
+      start: start ?? null,
+      end: end ?? null,
+      align: align ?? "exact",
+      normalize,
+      transform: transform ?? null,
+      baseMode: baseMode ?? "first_valid",
+      basePeriod: basePeriod ?? null,
+      eomMode: eomMode ?? "independent_eom",
+      excludeIncompleteMonth,
+    });
   }
   throw new AuthError(404);
 }
@@ -322,7 +356,7 @@ export async function handlePrivateRequest(request, env, options = {}) {
       });
     }
 
-    const params = isPost ? await readJsonBody(request) : parseUniqueQuery(url.search);
+    const params = isPost ? await readJsonBody(request, route) : parseUniqueQuery(url.search);
 
     if (route === "/auth/activate") {
       if (!validCredentialFields(params, ["initialPassword", "activationCode", "newPassword", "confirmPassword"])) {

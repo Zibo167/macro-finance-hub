@@ -2581,6 +2581,8 @@ fieldset:not(:disabled) .quiz-options label { cursor: pointer; }
 .private-chip button { display: inline-flex; color: var(--text-muted); }
 .private-chip button:hover { color: var(--semantic-negative); }
 .private-compare-controls { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px 18px; flex-wrap: wrap; margin-bottom: 12px; }
+.private-inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); cursor: pointer; min-height: 34px; }
+.private-inline-check input { accent-color: var(--brand-royal); width: 15px; height: 15px; }
 .private-compare-controls .private-align-field { grid-template-columns: minmax(0, 1fr); max-width: 100%; }
 .private-compare-controls .private-align-field select { min-width: 0; }
 .private-chip span, .private-picker-item span { min-width: 0; overflow-wrap: anywhere; }

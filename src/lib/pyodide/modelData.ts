@@ -1,7 +1,9 @@
 import {
   computeSeriesStats, filterRowsByDateRange, selectDataset, type MacroDataset, type MacroRow,
 } from "../quant/csv";
-import { auditTimeIndex, prepareTimeSeries, type GapStrategy, type TimeInterval } from "../quant/timeIndex";
+import {
+  auditTimeIndex, prepareTimeSeries, type CalendarOptions, type GapStrategy, type TimeInterval,
+} from "../quant/timeIndex";
 import type { ModelData, Transform } from "./types";
 
 export type SampleOptions = {
@@ -9,6 +11,7 @@ export type SampleOptions = {
   endDate?: string;
   /** Apply to the preview only. The model always receives the untransformed observations. */
   transform?: "level" | Transform;
+  calendar?: CalendarOptions;
 };
 
 function summarize(rows: MacroRow[], columns: string[], transform: "level" | Transform) {
@@ -37,13 +40,19 @@ function logReturns(rows: MacroRow[], columns: string[]): MacroRow[] {
 
 // Summaries use complete cases for the current columns only. A segmented total describes
 // adjacent differences; never hand that concatenation to a model as a continuous series.
-function preview(data: MacroDataset, columns: string[], strategy?: GapStrategy, transform: "level" | Transform = "level") {
+function preview(
+  data: MacroDataset,
+  columns: string[],
+  strategy?: GapStrategy,
+  transform: "level" | Transform = "level",
+  calendar?: CalendarOptions,
+) {
   const raw = data.rows.filter(row => columns.every(key => Number.isFinite(row.values[key])));
   const rawStats = summarize(raw, columns, "level");
   const segments: SegmentStats[] = [];
   try {
     if (data.metadata?.modelBlock) throw new Error(data.metadata.modelBlock);
-    const selection = prepareTimeSeries(data.rows, columns, strategy);
+    const selection = prepareTimeSeries(data.rows, columns, strategy, calendar);
     const { audit, rows, intervals, differenceSegments } = selection;
     const mode = strategy === "segmented-diff" ? "diff" : transform;
     if (strategy === "segmented-diff") {
@@ -55,7 +64,7 @@ function preview(data: MacroDataset, columns: string[], strategy?: GapStrategy, 
     return { audit, rawStats, effectiveStats: summarize(input, columns, mode), segments, blockReason: null };
   } catch (error) {
     return {
-      audit: auditTimeIndex(data.rows, columns), rawStats, effectiveStats: null, segments,
+      audit: auditTimeIndex(data.rows, columns, calendar), rawStats, effectiveStats: null, segments,
       blockReason: error instanceof Error ? error.message : "样本校验未通过。",
     };
   }
@@ -69,12 +78,14 @@ export function modelData(
   if (options.startDate || options.endDate) {
     data = selectDataset(data, filterRowsByDateRange(data, options.startDate, options.endDate));
   }
-  const stats = preview(data, columns, gapStrategy, options.transform);
+  const calendar = options.calendar;
+  const stats = preview(data, columns, gapStrategy, options.transform, calendar);
   stats.audit.wasUnsorted ||= data.audit.wasUnsorted;
   const payload: ModelData = {
     dates: data.rows.map(row => row.date), columns,
     values: data.rows.map(row => columns.map(key => row.values[key])),
     gapStrategy, sourceWasUnsorted: stats.audit.wasUnsorted,
+    ...(calendar ? { calendar } : {}),
   };
   if (data.metadata) {
     const { units, spread } = data.metadata;
@@ -92,13 +103,14 @@ export function modelData(
 
 export function selectionComment(payload: ModelData): string {
   if (payload.metadata?.modelBlock) return "# 来源样本不足，未选用建模区间";
-  const { dates, columns, values, gapStrategy } = payload;
+  const { dates, columns, values, gapStrategy, calendar } = payload;
   const rows: MacroRow[] = dates.map((date, i) => ({
     date, values: Object.fromEntries(columns.map((key, j) => [key, values[i]?.[j] ?? null])),
   }));
   try {
-    const { strategy, intervals } = prepareTimeSeries(rows, columns, gapStrategy);
-    return "# 处理策略 " + strategy + " · 实际区间 " +
+    const { strategy, intervals, audit } = prepareTimeSeries(rows, columns, gapStrategy, calendar);
+    const calTag = audit.observationOrderUsed ? " · 按交易日观测顺序（交易日历待核）" : "";
+    return "# 处理策略 " + strategy + calTag + " · 实际区间 " +
       intervals.map(s => s.start + " 至 " + s.end + "（" + s.count + " 期）").join("、");
   } catch {
     // Invalid raw requests remain reproducible. The script repeats validation and reports the cause.

@@ -7,7 +7,7 @@ import { ModelRunError } from "@/lib/pyodide/client";
 import type { ModelIssue, ModelRequest, ModelResult, Settings, Task } from "@/lib/pyodide/types";
 import { modelData } from "@/lib/pyodide/modelData";
 import { periodStart } from "@/lib/quant/csv";
-import { prepareTimeSeries, type GapStrategy } from "@/lib/quant/timeIndex";
+import { prepareTimeSeries, type CalendarOptions, type GapStrategy } from "@/lib/quant/timeIndex";
 import { seriesOptions, seriesColor } from "@/components/charts/macroOptions";
 import { EChartsClient } from "@/components/charts/EChartsClient";
 import { TimeAuditBanner } from "@/components/ui/TimeAuditBanner";
@@ -31,7 +31,16 @@ const taskKeys = Object.keys(tasks) as Task[];
 const periods = [1, 4, 12, 52, 252, 365];
 const transformLabels = { level: "原值", diff: "一阶差分", pct_return: "对数收益率 × 100" } as const;
 
-function annualPeriods({ data, meta }: Source) {
+function annualPeriods({ data, meta }: Source, calendar?: CalendarOptions, target?: string) {
+  if (target && calendar?.columnFrequencies?.[target] === "Q") return 4;
+  if (target && meta.frequency === "custom" && calendar?.columnFrequencies?.[target] === "W") return 52;
+  const hint = calendar?.frequency;
+  if (hint === "quarterly") return 4;
+  if (hint === "monthly") return 12;
+  if (hint === "weekly") return 52;
+  if (hint === "market_day") return 252;
+  if (hint === "daily") return 365;
+  if (hint === "annual") return 1;
   if (meta.frequency !== "custom") return meta.frequency === "monthly" ? 12 : 4;
   const dates = data.rows.slice(0, 32).map(row => Date.parse(periodStart(row.date)));
   const gaps = dates.slice(1).map((time, i) => (time - dates[i]) / 86400000).sort((a, b) => a - b);
@@ -109,21 +118,31 @@ function IssueCard({
 }
 
 const Preview = memo(function Preview({
-  source, columns, sampleInfo, strategy,
+  source, columns, sampleInfo, strategy, inputTransform,
 }: {
   source: Source;
   columns: string[];
   sampleInfo: SamplePreview;
   strategy?: GapStrategy;
+  inputTransform?: "raw" | "delta" | "index100";
 }) {
   const rows = source.data.rows;
-  const selected = columns.map(key => source.meta.columns.find(c => c.key === key)!);
+  const selected = columns.map(key => source.meta.columns.find(c => c.key === key)!).filter(Boolean);
+  if (!selected.length) return null;
   const primary = selected[0];
   const { rawStats, effectiveStats, segments, blockReason } = sampleInfo;
   const metadata = source.data.metadata;
   const watermark = metadata?.kind === "simulation"
     ? `${metadata.label}（非历史行情）`
     : metadata && metadata.kind !== "upload" ? metadata.label : `本地 CSV · ${source.meta.name}`;
+
+  const levelDisplayLabel = inputTransform === "index100"
+    ? "基期指数（=100），未差分"
+    : inputTransform === "delta"
+      ? "较基期变化，未差分"
+      : "原值（未差分）";
+  const transformDisplay = (t: "level" | "diff" | "pct_return") =>
+    t === "level" ? levelDisplayLabel : transformLabels[t];
 
   const effectiveUnit = effectiveStats?.transform === "pct_return" ? "%" : primary.unit;
   const formatRaw = (value: number | null) => formatMetric(value, primary.digits, primary.unit);
@@ -141,12 +160,12 @@ const Preview = memo(function Preview({
         <h2>样本概览</h2>
         <span className="meta">
           {strategy === "longest-contiguous" && effectiveStats
-            ? `入模区间 ${effectiveStats.start} 至 ${effectiveStats.end}（${effectiveStats.count} 期）`
+            ? `入模区间 ${effectiveStats.start} 至 ${effectiveStats.end}（${effectiveStats.count} 期 · ${transformDisplay(effectiveStats.transform)}）`
             : strategy === "segmented-diff" && segments.length > 0
               ? `分段差分 · ${segments.length} 段（不拼接估计）`
               : effectiveStats && effectiveStats.transform !== "level"
-                ? `入模变换 · ${transformLabels[effectiveStats.transform]}`
-                : "原始观测值"}
+                ? `入模变换 · ${transformDisplay(effectiveStats.transform)}`
+                : levelDisplayLabel}
         </span>
       </div>
       <div className="wb-key">{selected.map((column, i) => (
@@ -185,7 +204,7 @@ const Preview = memo(function Preview({
             <div className="wb-sample-head">
               <h3>{hasSeparateSample ? "实际入模样本" : "有效观测与入模样本"}</h3>
               <span className="meta">
-                {effectiveStats.start} 至 {effectiveStats.end} · {transformLabels[effectiveStats.transform]}
+                {effectiveStats.start} 至 {effectiveStats.end} · {transformDisplay(effectiveStats.transform)}
               </span>
             </div>
             <dl className="wb-stats">
@@ -275,16 +294,33 @@ const Preview = memo(function Preview({
   </div>;
 });
 
-function safePrepare(rows: Source["data"]["rows"], columns: string[], strategy?: GapStrategy) {
+function safePrepare(
+  rows: Source["data"]["rows"],
+  columns: string[],
+  strategy?: GapStrategy,
+  calendar?: CalendarOptions,
+) {
   try {
-    return { value: prepareTimeSeries(rows, columns, strategy), error: "" };
+    return { value: prepareTimeSeries(rows, columns, strategy, calendar), error: "" };
   } catch (caught) {
     return { value: null, error: caught instanceof Error ? caught.message : "样本校验未通过。" };
   }
 }
 
 export function ModelPanel({
-  source, run, busy, loading, requestedTask, onResetEngine,
+  source,
+  run,
+  busy,
+  loading,
+  requestedTask,
+  onResetEngine,
+  calendar,
+  initialTarget,
+  initialGroup,
+  targetRemovedNotice,
+  inputTransform,
+  onTargetChange,
+  onGroupChange,
 }: {
   source: Source;
   run: (request: ModelRequest) => Promise<ModelResult>;
@@ -292,22 +328,41 @@ export function ModelPanel({
   loading: boolean;
   requestedTask?: { task: Task; version: number } | null;
   onResetEngine?: () => void;
+  calendar?: CalendarOptions;
+  initialTarget?: string;
+  initialGroup?: string[];
+  targetRemovedNotice?: string;
+  inputTransform?: "raw" | "delta" | "index100";
+  onTargetChange?: (code: string) => void;
+  onGroupChange?: (codes: string[]) => void;
 }) {
   const { data, meta } = source;
   const derivedCol = data.metadata?.spread?.columnId;
-  const defaultTarget = source.key === "dashboard" && derivedCol && data.columns.includes(derivedCol)
-    ? derivedCol
-    : meta.defaultSeries[0];
+  const defaultTarget = targetRemovedNotice
+    ? ""
+    : initialTarget && data.columns.includes(initialTarget)
+      ? initialTarget
+      : source.key === "dashboard" && derivedCol && data.columns.includes(derivedCol)
+        ? derivedCol
+        : meta.defaultSeries[0];
+  const resolvedInitialGroup = (() => {
+    const validInitial = (initialGroup ?? []).filter(c => data.columns.includes(c)).slice(0, 4);
+    if (validInitial.length >= 2) return validInitial;
+    return ["us_10y", "cn_10y", "usdcny"].every(c => data.columns.includes(c))
+      ? ["us_10y", "cn_10y", "usdcny"]
+      : meta.defaultSeries.slice(0, 4);
+  })();
   const [task, setTask] = useState<Task>(requestedTask?.task ?? "adf");
   const [target, setTarget] = useState(defaultTarget);
-  const [group, setGroup] = useState(() => ["us_10y", "cn_10y", "usdcny"].every(c => data.columns.includes(c))
-    ? ["us_10y", "cn_10y", "usdcny"] : meta.defaultSeries.slice(0, 4));
+  const [group, setGroup] = useState(resolvedInitialGroup);
   const [gapStrategy, setGapStrategy] = useState<GapStrategy | undefined>(undefined);
+  const [observationOrderOptIn, setObservationOrderOptIn] = useState(false);
+  const [quarterlyAggOptIn, setQuarterlyAggOptIn] = useState(false);
   const [settings, setSettings] = useState<Settings>(() => ({
     adf: { regression: "c", autolag: "AIC", lag: 1 },
     arima: { p: 1, d: 1, q: 1, h: 12 },
-    garch: { transform: "diff", periodsPerYear: annualPeriods(source) },
-    coint_var: { y: group[0], x: group[1], mode: "auto", lag: "auto" },
+    garch: { transform: "diff", periodsPerYear: annualPeriods(source, calendar, defaultTarget) },
+    coint_var: { y: resolvedInitialGroup[0] ?? "", x: resolvedInitialGroup[1] ?? "", mode: "auto", lag: "auto" },
   }));
   const { adf, arima, garch, coint_var: joint } = settings;
   const [reports, setReports] = useState<Partial<Record<Task, Report>>>({});
@@ -315,7 +370,7 @@ export function ModelPanel({
   const config = tasks[task];
   const report = reports[task];
   const multi = task === "coint_var";
-  const activeColumns = useMemo(() => (multi ? group : [target]), [multi, group, target]);
+  const activeColumns = useMemo(() => (multi ? group : (target ? [target] : [])), [multi, group, target]);
   const columnLabels = useMemo(() => Object.fromEntries(meta.columns.map(c => [c.key, c.label])), [meta]);
 
   useEffect(() => {
@@ -323,6 +378,8 @@ export function ModelPanel({
     setTask(prev => {
       if ((requestedTask.task === "coint_var") !== (prev === "coint_var")) {
         setGapStrategy(undefined);
+        setQuarterlyAggOptIn(false);
+          setObservationOrderOptIn(false);
         setReports({});
       }
       return requestedTask.task;
@@ -330,21 +387,41 @@ export function ModelPanel({
     setRunIssue(null);
   }, [requestedTask]);
 
-  const baseAudit = useMemo(() => modelData(data, activeColumns).audit, [data, activeColumns]);
+  const effectiveCalendar = useMemo<CalendarOptions | undefined>(() => {
+    if (!calendar && !observationOrderOptIn && !quarterlyAggOptIn) return undefined;
+    return {
+      ...calendar,
+      ...(observationOrderOptIn ? { observationOrder: true } : {}),
+      ...(quarterlyAggOptIn ? { frequency: "quarterly" as const } : {}),
+    };
+  }, [calendar, observationOrderOptIn, quarterlyAggOptIn]);
+
+  const fallbackCols = useMemo(
+    () => (activeColumns.length ? activeColumns : [data.columns[0]]),
+    [activeColumns, data.columns],
+  );
+  const baseAudit = useMemo(
+    () => modelData(data, fallbackCols, undefined, { calendar: effectiveCalendar }).audit,
+    [data, fallbackCols, effectiveCalendar],
+  );
   const hasGaps = baseAudit.after.gapCount > 0;
+  const canOptObservationOrder = Boolean(
+    baseAudit.frequency === "market_day" && baseAudit.calendarStatus === "unverified",
+  );
+  const hasMixedQuarterBlock = Boolean(baseAudit.mixedQuarterMonthlyBlock);
   const activeStrategy = hasGaps ? gapStrategy : undefined;
   const previewTransform = task === "garch" ? garch.transform : "level";
   const sampleInfo = useMemo(
-    () => modelData(data, activeColumns, activeStrategy, { transform: previewTransform }),
-    [data, activeColumns, activeStrategy, previewTransform],
+    () => modelData(data, fallbackCols, activeStrategy, { transform: previewTransform, calendar: effectiveCalendar }),
+    [data, fallbackCols, activeStrategy, previewTransform, effectiveCalendar],
   );
   const { payload: sample, audit } = sampleInfo;
 
   const { continuous, longest, segmented } = useMemo(() => ({
-    continuous: hasGaps ? null : safePrepare(data.rows, activeColumns),
-    longest: hasGaps ? safePrepare(data.rows, activeColumns, "longest-contiguous") : null,
-    segmented: hasGaps ? safePrepare(data.rows, activeColumns, "segmented-diff") : null,
-  }), [hasGaps, data.rows, activeColumns]);
+    continuous: hasGaps ? null : safePrepare(data.rows, fallbackCols, undefined, effectiveCalendar),
+    longest: hasGaps ? safePrepare(data.rows, fallbackCols, "longest-contiguous", effectiveCalendar) : null,
+    segmented: hasGaps ? safePrepare(data.rows, fallbackCols, "segmented-diff", effectiveCalendar) : null,
+  }), [hasGaps, data.rows, fallbackCols, effectiveCalendar]);
   const prepared = activeStrategy === "longest-contiguous" ? longest
     : activeStrategy === "segmented-diff" ? segmented : continuous;
 
@@ -359,8 +436,12 @@ export function ModelPanel({
 
   function validate() {
     if (data.metadata?.modelBlock) return data.metadata.modelBlock;
+    if (!multi && !target) {
+      return targetRemovedNotice || "请先明确选择目标变量后再运行模型。";
+    }
     if (multi && group.length < 2) return "协整与 VAR 至少需要两个数值列，请更换数据源。";
     if (audit.duplicates.length) return "检测到重复日期冲突，请先修正原始数据后重新导入。";
+    if (audit.mixedQuarterMonthlyBlock) return audit.mixedQuarterMonthlyBlock;
     if (hasGaps && !activeStrategy) {
       return `时间缺口始于 ${audit.after.gaps[0]}（共 ${audit.after.gapCount} 期）。请先在上方选择「最长连续区间」或「分段差分」，不自动插值。`;
     }
@@ -381,6 +462,19 @@ export function ModelPanel({
     return "";
   }
   const issue = validate();
+
+  function selectTarget(value: string) {
+    if (!value) return;
+    if (annualPeriods(source, calendar, target) !== annualPeriods(source, calendar, value)) {
+      change("garch", { periodsPerYear: annualPeriods(source, calendar, value) });
+    }
+    setTarget(value);
+    onTargetChange?.(value);
+    setGapStrategy(undefined);
+    setObservationOrderOptIn(false);
+    setReports({});
+    setRunIssue(null);
+  }
 
   function change<K extends Task>(key: K, patch: Partial<Settings[K]>) {
     setSettings({ ...settings, [key]: { ...settings[key], ...patch } });
@@ -404,7 +498,10 @@ export function ModelPanel({
     const y = next.includes(joint.y) ? joint.y : next.find(c => c !== joint.x)!;
     const x = next.includes(joint.x) ? joint.x : next.find(c => c !== y)!;
     setGroup(next);
+    onGroupChange?.(next);
     setGapStrategy(undefined);
+    setQuarterlyAggOptIn(false);
+    setObservationOrderOptIn(false);
     setSettings({ ...settings, coint_var: { ...joint, y, x } });
     setReports({});
     setRunIssue(null);
@@ -447,8 +544,10 @@ export function ModelPanel({
 
   function selectTask(key: Task) {
     const nextMulti = key === "coint_var";
-    if (nextMulti !== multi && gapStrategy) {
+    if (nextMulti !== multi && (gapStrategy || quarterlyAggOptIn || observationOrderOptIn)) {
       setGapStrategy(undefined);
+      setQuarterlyAggOptIn(false);
+      setObservationOrderOptIn(false);
       setReports({});
     }
     setTask(key);
@@ -478,26 +577,41 @@ export function ModelPanel({
         </button>;
       })}
     </div>
-    {(hasGaps || audit.before.gapCount > 0 || audit.wasUnsorted || audit.alignmentLoss > 0 || meta.frequency === "custom") && (
+    {(hasGaps || audit.before.gapCount > 0 || audit.wasUnsorted || audit.alignmentLoss > 0
+      || meta.frequency === "custom" || Boolean(audit.calendarNote) || Boolean(audit.mixedQuarterMonthlyBlock)) && (
       <TimeAuditBanner
         audit={audit}
-        columns={activeColumns}
+        columns={fallbackCols}
         columnLabels={columnLabels}
-        scopeLabel={multi ? "当前多变量联合样本" : `当前选列 ${columnLabels[target] ?? target}`}
+        scopeLabel={multi ? "当前多变量联合样本" : target ? `当前选列 ${columnLabels[target] ?? target}` : "待选目标变量"}
       />
     )}
     <div className="lab-grid" id="model-panel" role="tabpanel" aria-labelledby={"tab-" + task}>
       <div className="lab-controls">
         <h2>{config.code}{task === "garch" ? "(1,1)" : ""} 模型设定</h2>
         <fieldset disabled={busy} className="wb-inputs">
-          {!multi && <Field label="目标变量" value={target} options={data.columns}
-            names={meta.columns.map(c => c.label === c.key ? c.label : c.label + " · " + c.key)}
-            change={value => {
-              setTarget(value);
-              setGapStrategy(undefined);
-              setReports({});
-              setRunIssue(null);
-            }} />}
+          {!multi && (
+            target ? (
+              <Field label="目标变量" value={target} options={data.columns}
+                names={meta.columns.map(c => c.label === c.key ? c.label : c.label + " · " + c.key)}
+                change={selectTarget} />
+            ) : (
+              <label className="wb-field">目标变量
+                <select
+                  aria-label="目标变量"
+                  value=""
+                  onChange={event => selectTarget(event.target.value)}
+                >
+                  <option value="">请重新选择目标变量…</option>
+                  {meta.columns.map(c => (
+                    <option key={c.key} value={c.key}>
+                      {c.label === c.key ? c.label : `${c.label} · ${c.key}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )
+          )}
           {task === "adf" && <>
             <Field label="回归设定" value={adf.regression} options={["c", "ct", "n"] as const}
               names={["含截距 · c", "含截距与趋势 · ct", "无截距 · n"]} change={regression => change("adf", { regression })} />
@@ -548,6 +662,56 @@ export function ModelPanel({
             <p className="wb-adf-sync">协整前提与 VAR 自动变换沿用当前 ADF 设定（{adfTag}）。</p>
           </>}
         </fieldset>
+        {canOptObservationOrder && (
+          <div className="gap-strategy-box" role="group" aria-label="交易日历选项">
+            <h3>交易日历选项（未核对完整法定休市日）</h3>
+            <p className="lab-note">
+              已排除周末休市日；其余未出现的工作日可能为市场休市日。若已确认数据无真实漏报，可显式按交易日观测顺序处理（不补零、不插值）：
+            </p>
+            <div className="gap-options">
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={observationOrderOptIn}
+                onClick={() => {
+                  setObservationOrderOptIn(prev => !prev);
+                  setGapStrategy(undefined);
+                  setReports({});
+                  setRunIssue(null);
+                }}
+              >
+                <span><strong>{observationOrderOptIn ? "已启用：按交易日观测顺序处理" : "按交易日观测顺序处理（交易日历待核）"}</strong></span>
+                <small>{observationOrderOptIn ? "再次点击可恢复工作日缺口核查" : "显式确认后按现有有序交易日连续估计，并标注交易日历待核"}</small>
+              </button>
+            </div>
+          </div>
+        )}
+        {(hasMixedQuarterBlock || quarterlyAggOptIn) && multi && (
+          <div className="gap-strategy-box" role="group" aria-label="月季混频多变量选项">
+            <h3>季频与月频混频处理</h3>
+            <p className="lab-note">
+              {quarterlyAggOptIn
+                ? "当前已按季末月显式聚合为季度同频（仅保留 03/06/09/12 月，不插值）。"
+                : "季频序列在非季末月为结构性空月，不能直接与月频序列合并做月频 VAR/协整。"}
+            </p>
+            <div className="gap-options">
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={quarterlyAggOptIn}
+                onClick={() => {
+                  setQuarterlyAggOptIn(prev => !prev);
+                  setGapStrategy(undefined);
+                  setReports({});
+                  setRunIssue(null);
+                }}
+              >
+                <span><strong>{quarterlyAggOptIn ? "已启用：按季末聚合为季度同频" : "显式按季末聚合为季度同频"}</strong></span>
+                <small>仅保留季末月（Q1–Q4），不补月、不插值</small>
+              </button>
+            </div>
+          </div>
+        )}
         {hasGaps && (
           <div className="gap-strategy-box" role="group" aria-label="时间缺口处理策略">
             <h3>时间缺口处理（必选，不自动插值）</h3>
@@ -614,13 +778,20 @@ export function ModelPanel({
               {...report}
               busy={busy}
               onReturnAdf={col => {
-                if (col && data.columns.includes(col)) setTarget(col);
+                if (col && col !== target && data.columns.includes(col)) selectTarget(col);
                 selectTask("adf");
               }}
               onRunExploratoryVar={() => void estimate(true)}
             />
           )
-          : <Preview source={source} columns={sample.columns} sampleInfo={sampleInfo} strategy={activeStrategy} />}
+          : target || multi
+            ? <Preview source={source} columns={sample.columns} sampleInfo={sampleInfo} strategy={activeStrategy} inputTransform={inputTransform} />
+            : (
+              <section className="wb-sample-panel wb-sample-blocked" role="status">
+                <div className="wb-sample-head"><h3>请先选择目标变量</h3></div>
+                <p className="lab-note">{targetRemovedNotice || "原目标变量已移除，请从左侧重新指定目标变量后再运行模型。"}</p>
+              </section>
+            )}
       </div>
     </div>
   </>;

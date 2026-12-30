@@ -46,7 +46,7 @@ function downloadCsv(name: string, data: MacroDataset) {
 }
 
 function isValidIsoDate(value: string) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value)
+  return /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value)
     && Number.isFinite(Date.parse(value))
     && new Date(value + "T00:00:00Z").toISOString().slice(0, 10) === value;
 }
@@ -76,39 +76,43 @@ function buildPublicUrl(params: {
     const pair: [string, string] | null = params.spread
       ? [params.spread.left, params.spread.right]
       : meta.defaultSpread ? [...meta.defaultSpread] : null;
-    const safePair = pair && !(pair[0] === "us_2y" && pair[1] === "us_10y") ? pair : null;
     const route: DataRoute = {
       source: "simulation",
       dataset: meta.id,
       version: "sim-v1",
       start: params.start || undefined,
       end: params.end || undefined,
-      spread: safePair,
-      unit: safePair ? unitFromSpread(params.spread) : undefined,
+      spread: pair,
+      unit: pair ? unitFromSpread(params.spread) : undefined,
     };
     return serializeDataQuery(route);
   }
   if (params.officialDataset === "us_treasury_history") {
-    const safePair: [string, string] = ["ust_10y_pct", "ust_2y_pct"];
+    const orderedPair: [string, string] = params.spread
+      ? [params.spread.left, params.spread.right]
+      : ["ust_10y_pct", "ust_2y_pct"];
     const route: DataRoute = {
       source: "official",
       dataset: "us_treasury_history",
       version: params.officialVersion || undefined,
       start: params.start || undefined,
       end: params.end || undefined,
-      spread: safePair,
+      spread: orderedPair,
       unit: "bp",
       aggregation: params.usAggregation === "mean" ? "mean" : "eom",
     };
     return serializeDataQuery(route);
   }
+  const orderedCnPair: [string, string] = params.spread
+    ? [params.spread.left, params.spread.right]
+    : ["cn_m1_yoy", "cn_m2_yoy"];
   const route: DataRoute = {
     source: "official",
     dataset: "cn_monetary_vintages",
     version: params.officialVersion || undefined,
     start: params.start || undefined,
     end: params.end || undefined,
-    spread: ["cn_m1_yoy", "cn_m2_yoy"],
+    spread: orderedCnPair,
     unit: unitFromSpread(params.spread),
     definition: params.cnDefinition,
     asOf: params.cnAsOf,
@@ -146,6 +150,7 @@ export function DataDashboard({
   const [urlError, setUrlError] = useState("");
   const [expectedVersion, setExpectedVersion] = useState<string | null>(null);
   const [requestedUnit, setRequestedUnit] = useState<PublicUnit | undefined>(undefined);
+  const [requestedSpread, setRequestedSpread] = useState<[string, string] | null>(null);
   const [dragging, setDragging] = useState(false);
   const [includeSpread, setIncludeSpread] = useState(false);
   const [range, setRange] = useState({ start: "", end: "", years: 0, strict: false });
@@ -178,6 +183,7 @@ export function DataDashboard({
       setUrlError("");
       setExpectedVersion(null);
       setRequestedUnit(undefined);
+      setRequestedSpread(null);
       setSourceMode("simulation");
       setBuiltin(0);
       setRange({ start: "", end: "", years: 0, strict: false });
@@ -190,6 +196,7 @@ export function DataDashboard({
       setUrlError(`无法还原此公开研究配置：${parsed.reason}`);
       setExpectedVersion(null);
       setRequestedUnit(undefined);
+      setRequestedSpread(null);
       setRange({ start: "", end: "", years: 0, strict: false });
       setSpread(undefined);
       return;
@@ -198,6 +205,7 @@ export function DataDashboard({
     setUrlError("");
     setExpectedVersion(route.version ?? null);
     setRequestedUnit(route.unit);
+    setRequestedSpread(route.spread ? [...route.spread] : null);
     setRange({
       start: route.start ?? "",
       end: route.end ?? "",
@@ -286,22 +294,38 @@ export function DataDashboard({
     if (!officialSnapshot || versionMismatch) return null;
     if (officialDataset === "us_treasury_history") {
       const data = treasuryDataset(officialSnapshot, usAggregation);
-      return { meta: officialMeta(data), data };
+      const meta = officialMeta(data);
+      if (requestedSpread && data.metadata?.spread) {
+        const left = meta.columns.find(c => c.key === requestedSpread[0]);
+        const right = meta.columns.find(c => c.key === requestedSpread[1]);
+        if (left && right && left !== right) {
+          const orderedSpread = { ...spreadDefinition(left, right, true), aggregation: usAggregation };
+          const updated = { ...data, metadata: { ...data.metadata, spread: orderedSpread } };
+          return { meta: officialMeta(updated), data: updated };
+        }
+      }
+      return { meta, data };
     }
     if (!cnDefinition || !cnAsOf || !isValidIsoDate(cnAsOf)) return null;
     try {
       const data = monetaryDataset(officialSnapshot, cnDefinition, cnAsOf);
-      if (requestedUnit === "bp" && data.metadata?.spread) {
+      if ((requestedSpread || requestedUnit === "bp") && data.metadata?.spread) {
         const meta = officialMeta(data);
-        const [a, b] = [meta.columns[0], meta.columns[1]];
-        const bpSpread = spreadDefinition(a, b, true);
-        return { meta, data: { ...data, metadata: { ...data.metadata, spread: bpSpread } } };
+        const leftKey = requestedSpread?.[0] ?? data.metadata.spread.left;
+        const rightKey = requestedSpread?.[1] ?? data.metadata.spread.right;
+        const a = meta.columns.find(c => c.key === leftKey);
+        const b = meta.columns.find(c => c.key === rightKey);
+        if (a && b && a !== b) {
+          const customSpread = spreadDefinition(a, b, requestedUnit === "bp");
+          const updated = { ...data, metadata: { ...data.metadata, spread: customSpread } };
+          return { meta: officialMeta(updated), data: updated };
+        }
       }
       return { meta: officialMeta(data), data };
     } catch {
       return null;
     }
-  }, [officialSnapshot, versionMismatch, officialDataset, usAggregation, cnDefinition, cnAsOf, requestedUnit]);
+  }, [officialSnapshot, versionMismatch, officialDataset, usAggregation, cnDefinition, cnAsOf, requestedUnit, requestedSpread]);
 
   const rawActiveSource: Source | null = urlError || versionMismatch
     ? null
@@ -339,6 +363,7 @@ export function DataDashboard({
   }, [activeSource, start, end, spread]);
 
   function syncUrl(overrides: Partial<Parameters<typeof buildPublicUrl>[0]> = {}, replace = false) {
+    const activeSpread = "spread" in overrides ? overrides.spread : (spread ?? activeSource?.data.metadata?.spread);
     const next = buildPublicUrl({
       sourceMode,
       builtin,
@@ -349,8 +374,8 @@ export function DataDashboard({
       cnAsOf,
       start: range.start || undefined,
       end: range.end || undefined,
-      spread,
       ...overrides,
+      spread: activeSpread,
     });
     pushHistoryUrl(next, replace);
   }
@@ -360,6 +385,7 @@ export function DataDashboard({
     setUrlError("");
     setExpectedVersion(null);
     setRequestedUnit(undefined);
+    setRequestedSpread(null);
     setSourceMode(next);
     setUpload(null);
     setError("");
@@ -398,7 +424,10 @@ export function DataDashboard({
     setSourceMode("simulation");
     setBuiltin(index);
     const keepSpread = !upload && index === builtin ? spread : undefined;
-    if (!keepSpread) setSpread(undefined);
+    if (!keepSpread) {
+      setSpread(undefined);
+      setRequestedSpread(null);
+    }
     setUpload(null);
     setError("");
     setIncludeSpread(false);
@@ -418,6 +447,7 @@ export function DataDashboard({
     setUrlError("");
     setExpectedVersion(null);
     setRequestedUnit(undefined);
+    setRequestedSpread(null);
     setSourceMode("official");
     setOfficialDataset(next);
     setUpload(null);
@@ -438,7 +468,12 @@ export function DataDashboard({
   function chooseUsAggregation(next: Aggregation) {
     if (next === usAggregation) return;
     setUsAggregation(next);
-    setSpread(undefined);
+    const preserved = spread
+      ? { ...spread, aggregation: next }
+      : officialSource?.data.metadata?.spread
+        ? { ...officialSource.data.metadata.spread, aggregation: next }
+        : undefined;
+    setSpread(preserved);
     setError("");
     syncUrl({
       sourceMode: "official",
@@ -446,7 +481,7 @@ export function DataDashboard({
       usAggregation: next,
       start: range.start || rows[0]?.date,
       end: range.end || rows.at(-1)?.date,
-      spread: undefined,
+      spread: preserved,
     });
   }
 
@@ -461,7 +496,6 @@ export function DataDashboard({
       cnDefinition: next,
       start: undefined,
       end: undefined,
-      spread: undefined,
     });
   }
 
@@ -478,7 +512,6 @@ export function DataDashboard({
       cnAsOf: validDate,
       start: undefined,
       end: undefined,
-      spread: undefined,
     });
   }
 
@@ -495,6 +528,7 @@ export function DataDashboard({
     setSpread(nextSpread);
     if (!upload) {
       setRequestedUnit(unitFromSpread(nextSpread));
+      setRequestedSpread([nextSpread.left, nextSpread.right]);
       syncUrl({
         spread: nextSpread,
         start: start || undefined,

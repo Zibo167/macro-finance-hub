@@ -70,6 +70,19 @@ function labelOf(meta) {
   return `${meta.code} ${meta.name}`.replace(/[\s_./:-]/g, "").toLowerCase();
 }
 
+// Existing D1 catalogs store annotations produced at import time.
+export function withUnitCaveats(meta) {
+  const unit = meta.unit || "";
+  const notes = [...(meta.caveats ?? [])];
+  if (!unit && !notes.some(note => note.includes("源目录单位留空"))) {
+    notes.push("源目录单位留空（指数类请按原始来源核对单位与基期，不猜测覆盖原定义）。");
+  }
+  if (unit === "%" && /pmi|采购经理/.test(labelOf(meta)) && !notes.some(note => note.includes("扩散指数"))) {
+    notes.push("源目录原标为 %，PMI 实为扩散指数（50 为荣枯线，概览页按指数点展示），保留原目录定义不直接覆盖。");
+  }
+  return { ...meta, unit, caveats: notes };
+}
+
 export function annotate(meta, watchSet) {
   const out = { ...meta };
   for (const key of ["unit", "provider", "publisher", "notes"]) {
@@ -103,8 +116,7 @@ export function annotate(meta, watchSet) {
     business_cycle: cn && CYCLE.test(label),
   };
 
-  const notes = [RETROSPECTIVE];
-  if (!out.unit) notes.push("源目录单位留空，需核实口径。");
+  const notes = withUnitCaveats({ ...out, caveats: [RETROSPECTIVE] }).caveats;
   if (/累计|ytd|fiscalgrowth/.test(label)) notes.push("累计同比不可直接相减推算单月同比。");
   if (/m1/.test(label)) notes.push("M1 在 2025 年前后的口径待核实。");
   if (valuation) notes.push(TOPICS.equity_valuation);

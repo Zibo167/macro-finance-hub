@@ -107,8 +107,24 @@ def _monthly(points, freq, first, last):
         period = point["period"]
         month = _bounds(period)[1].isoformat()[:7] if freq == "Q" else period[:7]
         if first <= month <= last and (month not in months or point["value"] is not None):
-            months[month] = dict(point, period=month)
+            months[month] = dict(point, period=month, obsDate=point["obsDate"] or (period if freq in ("D", "W") else None))
     return list(months.values())
+
+
+def _is_partial_month(month: str, start: str | None, end: str | None) -> bool:
+    year, m = int(month[:4]), int(month[5:7])
+    last_day = calendar.monthrange(year, m)[1]
+    if end and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", end) and end[:7] == month and int(end[8:10]) < last_day:
+        return True
+    if start and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", start) and start[:7] == month and int(start[8:10]) > 1:
+        return True
+    return False
+
+
+def _delta_unit(unit: str) -> str:
+    if unit == "%":
+        return "个百分点"
+    return unit or "较基期变化"
 
 
 class Repository:
@@ -237,37 +253,250 @@ class Repository:
         return dict(meta=meta, observations=points, gaps=_gaps(points, meta["frequency"]),
                     stats=_stats(points))
 
-    def compare_series(self, codes, start=None, end=None, align="exact", normalize=False):
+    def compare_series(
+        self,
+        codes,
+        start=None,
+        end=None,
+        align="exact",
+        normalize=False,
+        transform=None,
+        baseMode="first_valid",
+        basePeriod=None,
+        eomMode="independent_eom",
+        excludeIncompleteMonth=False,
+    ):
         if align not in ("exact", "monthly_eom", "raw_overlay") or type(normalize) is not bool:
             raise ValueError
+        eff_transform = transform if transform is not None else ("index100" if normalize else "raw")
+        if eff_transform not in ("raw", "delta", "index100"):
+            raise ValueError
+        if baseMode not in ("first_valid", "common_first", "custom"):
+            raise ValueError
+        if basePeriod is not None and (not isinstance(basePeriod, str) or not basePeriod.strip()):
+            raise ValueError
+        if baseMode == "custom" and eff_transform != "raw":
+            if basePeriod is None:
+                raise ValueError
+            _bounds(basePeriod.strip())
+        if eomMode not in ("independent_eom", "last_common_date"):
+            raise ValueError
+        if type(excludeIncompleteMonth) is not bool:
+            raise ValueError
+
         metas = self._select(codes)
         warnings = comparison_warnings(metas)
+        raw_points_by_code = {}
+        for meta in metas:
+            points = self._points(meta, start, end, monthly=False)
+            # Calendar overlap alone can include a later month/quarter-end observation.
+            if align == "monthly_eom" and end and len(end) == 10:
+                points = [pt for pt in points if not pt["obsDate"] or pt["obsDate"] <= end]
+            raw_points_by_code[meta["code"]] = points
+
+        # Build aligned per-series observations before applying any value transformation.
+        aligned_by_code = {}
+        if align == "monthly_eom":
+            first_m = _period(date.min if start is None else _bounds(start)[0], "M")
+            last_m = _period(date.max if end is None else _bounds(end)[1], "M")
+            dated_codes = [m["code"] for m in metas if m["frequency"] in ("D", "W")]
+            if eomMode == "last_common_date" and len(dated_codes) >= 2:
+                # Group each daily/weekly series by month -> {obsDate: point}
+                by_month_date = {}
+                all_months = set()
+                for code in dated_codes:
+                    m_map = {}
+                    for pt in raw_points_by_code[code]:
+                        if pt["value"] is None:
+                            continue
+                        obs_day = pt["obsDate"] or pt["period"]
+                        month = obs_day[:7]
+                        if first_m <= month <= last_m:
+                            m_map.setdefault(month, {})[obs_day] = pt
+                            all_months.add(month)
+                    by_month_date[code] = m_map
+                common_by_month = {}
+                for month in sorted(all_months):
+                    sets = [set(by_month_date[c].get(month, {}).keys()) for c in dated_codes]
+                    inter = set.intersection(*sets) if sets else set()
+                    if inter:
+                        common_by_month[month] = max(inter)
+                for meta in metas:
+                    code = meta["code"]
+                    if code in dated_codes:
+                        pts = []
+                        for month, day in sorted(common_by_month.items()):
+                            src = by_month_date[code][month][day]
+                            pts.append(dict(src, period=month, obsDate=day))
+                        aligned_by_code[code] = pts
+                    else:
+                        aligned_by_code[code] = _monthly(raw_points_by_code[code], meta["frequency"], first_m, last_m)
+            else:
+                for meta in metas:
+                    aligned_by_code[meta["code"]] = _monthly(
+                        raw_points_by_code[meta["code"]], meta["frequency"], first_m, last_m
+                    )
+            if excludeIncompleteMonth:
+                removed_partial = False
+                for code, pts in list(aligned_by_code.items()):
+                    filtered = [pt for pt in pts if not _is_partial_month(pt["period"], start, end)]
+                    if len(filtered) != len(pts):
+                        removed_partial = True
+                    aligned_by_code[code] = filtered
+                if removed_partial:
+                    warnings.append("已按设定排除受起止日期月中截断的未完整月。")
+        else:
+            for meta in metas:
+                aligned_by_code[meta["code"]] = [dict(pt) for pt in raw_points_by_code[meta["code"]]]
+
+        # Compute base periods & apply transform strictly without silent zero-base skipping.
+        common_period = None
+        if eff_transform in ("delta", "index100") and baseMode == "common_first":
+            valid_sets = [
+                {pt["period"] for pt in aligned_by_code[m["code"]] if pt["value"] is not None}
+                for m in metas
+            ]
+            common_all = set.intersection(*valid_sets) if valid_sets else set()
+            if common_all:
+                common_period = min(common_all, key=lambda p: (_bounds(p)[0], p))
+            else:
+                warnings.append("所选序列在当前区间内没有共同有效基期，请调整区间或改选逐列首期。")
+
+        column_meta = {}
         series = []
         axes = {}
+        obs_date_axes = {}
         for meta in metas:
-            points = self._points(meta, start, end, monthly=align == "monthly_eom")
-            if normalize:
-                base = next((pt["value"] for pt in points if pt["value"] not in (None, 0)), None)
-                if base is None:
-                    warnings.append(f"{meta['name']} 在所选区间无有效非零基期，标准化结果留空。")
-                for pt in points:
-                    value = pt["value"]
-                    pt["value"] = value / base * 100 if base is not None and value is not None else None
+            code = meta["code"]
+            points = [dict(pt) for pt in aligned_by_code[code]]
+            by_period = {pt["period"]: pt["value"] for pt in points}
+            req_base = None
+            if eff_transform in ("delta", "index100"):
+                if baseMode == "custom" and basePeriod:
+                    req_base = basePeriod.strip()
+                elif baseMode == "common_first":
+                    req_base = common_period
+                else:
+                    first_non_null = next((pt for pt in points if pt["value"] is not None), None)
+                    req_base = first_non_null["period"] if first_non_null else None
+
+            base_val = by_period.get(req_base) if req_base is not None else None
+            suggested = next(
+                (pt["period"] for pt in points if pt["value"] is not None and pt["value"] != 0),
+                None,
+            )
+            status = "ok"
+            direction_flipped = False
+            eff_base_period = req_base if base_val is not None else None
+            display_unit = meta["unit"]
+
+            if eff_transform == "delta":
+                display_unit = _delta_unit(meta["unit"])
+                if base_val is None:
+                    status = "missing_base"
+                    warnings.append(f"{meta['name']} 在指定基准期无有效观测，较基期变化留空。")
+                    for pt in points:
+                        pt["value"] = None
+                else:
+                    for pt in points:
+                        pt["value"] = pt["value"] - base_val if pt["value"] is not None else None
+            elif eff_transform == "index100":
+                display_unit = "基期=100"
+                if base_val is None:
+                    status = "missing_base"
+                    warnings.append(f"{meta['name']} 在基准期无有效观测，基期=100 留空。")
+                    for pt in points:
+                        pt["value"] = None
+                elif base_val == 0:
+                    status = "zero_base"
+                    eff_base_period = None
+                    hint = f"（如 {suggested}）" if suggested else ""
+                    warnings.append(
+                        f"{meta['name']} 在基准期 {req_base} 数值为 0，无法作基期=100 分母（已禁止静默更换基期）；"
+                        f"请改用「较基期变化」或显式改选非零基准期{hint}。"
+                    )
+                    for pt in points:
+                        pt["value"] = None
+                else:
+                    if base_val < 0:
+                        status = "negative_base"
+                        direction_flipped = True
+                        warnings.append(
+                            f"{meta['name']} 基准期 {req_base} 为负值（{base_val}），按基期=100 比值换算会翻转全部涨跌方向；"
+                            "对利差、增速等可过零序列，建议改用「较基期变化」以保留原始方向与单位。"
+                        )
+                    for pt in points:
+                        if pt["value"] is not None:
+                            pt["value"] = pt["value"] / base_val * 100 or 0.0
+
+            column_meta[code] = {
+                "basePeriod": eff_base_period,
+                "baseValue": base_val,
+                "requestedBasePeriod": req_base,
+                "status": status,
+                "directionFlipped": direction_flipped,
+                "suggestedBasePeriod": suggested if status == "zero_base" else None,
+                "originalUnit": meta["unit"],
+                "displayUnit": display_unit,
+                "transform": eff_transform,
+            }
             series.append(dict(meta=meta, observations=points))
             if align != "raw_overlay":
-                axes[meta["code"]] = {pt["period"]: pt["value"] for pt in points}
+                axes[code] = {pt["period"]: pt["value"] for pt in points}
+                obs_date_axes[code] = {
+                    pt["period"]: pt["obsDate"] or (pt["period"] if meta["frequency"] in ("D", "W") else None)
+                    for pt in points
+                }
+
         rows = []
+        has_date_mismatch = False
+        has_partial_month = False
         if axes:
-            # Union with nulls retains partial observations. Never join by row number.
             periods = set().union(*axes.values())
             for period in sorted(periods, key=lambda p: (_bounds(p)[0], p)):
-                rows.append(dict(period=period, values={k: axis.get(period) for k, axis in axes.items()}))
+                vals = {k: axis.get(period) for k, axis in axes.items()}
+                odates = {k: obs_date_axes[k].get(period) for k in axes}
+                distinct_dates = {d for d in odates.values() if d}
+                mismatch = align == "monthly_eom" and len(distinct_dates) > 1
+                if mismatch:
+                    has_date_mismatch = True
+                partial = align == "monthly_eom" and _is_partial_month(period, start, end)
+                if partial:
+                    has_partial_month = True
+                as_of = max(distinct_dates) if distinct_dates else None
+                rows.append(dict(
+                    period=period,
+                    values=vals,
+                    obsDates=odates,
+                    asOf=as_of,
+                    partial=partial,
+                    dateMismatch=mismatch,
+                ))
             if not any(all(v is not None for v in r["values"].values()) for r in rows):
                 if align == "exact" and len({m["frequency"] for m in metas}) > 1:
                     warnings.append("混频序列没有完全相同的有效观察期，可显式选择月末降频或独立日期轴。")
                 else:
                     warnings.append("所选区间没有共同有效观察期，空档未插值。")
-        return dict(align=align, normalized=normalize, series=series, rows=rows, warnings=warnings)
+        if has_date_mismatch and eomMode == "independent_eom":
+            warnings.append(
+                "部分月份各列实际观测末日不同（详见各列日期标注）；"
+                "派生同日利差仍按最后共同交易日计算，不会用不同日期末值相减覆盖，可切换「最后共同日」对照。"
+            )
+        if has_partial_month and not excludeIncompleteMonth:
+            warnings.append("区间包含月中截断的未完整月（表中已标注最后观测日与「未完整月」），可勾选「排除未完整月」。")
+
+        return dict(
+            align=align,
+            normalized=eff_transform == "index100",
+            transform=eff_transform,
+            baseMode=baseMode,
+            eomMode=eomMode,
+            excludeIncompleteMonth=excludeIncompleteMonth,
+            columnMeta=column_meta,
+            series=series,
+            rows=rows,
+            warnings=warnings,
+        )
 
     def get_topic_bundle(self, topic_id):
         if not isinstance(topic_id, str) or topic_id not in TOPICS:
@@ -275,11 +504,18 @@ class Repository:
         entries = self.list_catalog(topic=topic_id)["items"]
         return build_bundle(topic_id, entries, self._points)
 
-    def export_series_csv(self, codes, start=None, end=None, align="exact"):
-        result = self.compare_series(codes, start, end, align)
+    def export_series_csv(
+        self, codes, start=None, end=None, align="exact",
+        eomMode="independent_eom", excludeIncompleteMonth=False,
+    ):
+        result = self.compare_series(
+            codes, start, end, align,
+            eomMode=eomMode, excludeIncompleteMonth=excludeIncompleteMonth,
+        )
         columns = [{key: entry["meta"][key] for key in ("code", "frequency", "unit", "recordType")}
                    for entry in result["series"]]
         info = dict(sourceKind="private", point_in_time_ready=0, align=align, columns=columns,
+                    eomMode=eomMode, excludeIncompleteMonth=excludeIncompleteMonth,
                     warnings=result["warnings"])
         stream = io.StringIO(newline="")
         stream.write("# macro-finance-private-v3 " + json.dumps(info, ensure_ascii=False) + "\r\n")

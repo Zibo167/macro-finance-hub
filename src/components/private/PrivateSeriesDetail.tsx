@@ -8,7 +8,9 @@ import type { EChartsOption } from "echarts";
 import { EChartsClient, ink } from "@/components/charts/EChartsClient";
 import { PrivateApiError, fetchPrivateSeries } from "@/lib/private/client";
 import type { PrivateSeriesDetail } from "@/lib/private/types";
-import { formatPercentile, formatPrivateNumber, frequencyLabels, chartSlots } from "./format";
+import {
+  chartSlots, formatPercentile, formatPrivateNumber, frequencyLabels, validatePrivateDateRange,
+} from "./format";
 import { usePrivateDownload } from "./usePrivateDownload";
 
 function buildDetailChartOption(detail: PrivateSeriesDetail): EChartsOption {
@@ -90,13 +92,14 @@ export function PrivateSeriesDetailPanel({
   code: string;
   onClose: () => void;
   onAddCompare: (code: string) => void;
-  onSendModel: (detail: PrivateSeriesDetail) => void;
+  onSendModel: (detail: PrivateSeriesDetail, range?: { start?: string; end?: string }) => void;
   onAuthFailure: (message: string) => void;
   onActivity: () => void;
 }) {
   const [detail, setDetail] = useState<PrivateSeriesDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [rangeError, setRangeError] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [applied, setApplied] = useState<{ start?: string; end?: string }>({});
@@ -165,14 +168,21 @@ export function PrivateSeriesDetailPanel({
         </button>
       </div>
 
-      {loading && <p className="meta" role="status">正在从本地只读私库加载历史观测…</p>}
+      {loading && <p className="meta" role="status">正在从私人只读库加载历史观测…</p>}
       {error && <p className="data-error" role="alert"><TriangleAlert size={15} strokeWidth={1.65} />{error}</p>}
+      {rangeError && <p className="data-error" role="alert"><TriangleAlert size={15} strokeWidth={1.65} />{rangeError}</p>}
 
       {!loading && (
         <div className="private-detail-toolbar">
           <form className="private-range-form" onSubmit={event => {
             event.preventDefault();
-            setApplied({ start: start.trim() || undefined, end: end.trim() || undefined });
+            const check = validatePrivateDateRange(start, end);
+            if (!check.valid) {
+              setRangeError(check.error);
+              return;
+            }
+            setRangeError("");
+            setApplied({ start: check.start, end: check.end });
           }}>
             <CalendarDays size={15} strokeWidth={1.65} />
             <input
@@ -180,7 +190,7 @@ export function PrivateSeriesDetailPanel({
               aria-label="起始观察期"
               placeholder="起始期如 2020-01"
               value={start}
-              onChange={event => setStart(event.target.value)}
+              onChange={event => { setRangeError(""); setStart(event.target.value); }}
             />
             <span>至</span>
             <input
@@ -188,11 +198,12 @@ export function PrivateSeriesDetailPanel({
               aria-label="结束观察期"
               placeholder="结束期如 2026-12"
               value={end}
-              onChange={event => setEnd(event.target.value)}
+              onChange={event => { setRangeError(""); setEnd(event.target.value); }}
             />
             <button type="submit" className="data-link">筛选区间</button>
             {(applied.start || applied.end) && (
               <button type="button" className="data-link" onClick={() => {
+                setRangeError("");
                 setStart("");
                 setEnd("");
                 setApplied({});
@@ -203,12 +214,18 @@ export function PrivateSeriesDetailPanel({
             <button type="button" className="data-link" onClick={() => onAddCompare(detail.meta.code)}>
               <GitCompare size={15} strokeWidth={1.65} />加入对比
             </button>
-            <button type="button" className="data-link" onClick={() => onSendModel(detail)}>
+            <button type="button" className="data-link" onClick={() => onSendModel(detail, applied)}>
               <Activity size={15} strokeWidth={1.65} />送入计量分析
             </button>
-            <button type="button" className="data-link" disabled={exporting} onClick={() => void download(
-              { codes: [detail.meta.code], ...applied, align: "exact" }, `private_${detail.meta.code}.csv`,
-            )}>
+            <button
+              type="button"
+              className="data-link"
+              disabled={exporting}
+              title="仅限当前已登录本人会话导出 CSV"
+              onClick={() => void download(
+                { codes: [detail.meta.code], ...applied, align: "exact" }, `private_${detail.meta.code}.csv`,
+              )}
+            >
               <Download size={15} strokeWidth={1.65} />{exporting ? "导出中…" : "导出私人 CSV"}
             </button>
           </div>}

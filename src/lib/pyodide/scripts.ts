@@ -51,6 +51,13 @@ def model_metadata(options, result, selection):
     segmented = strategy == "segmented-diff"
     interval = None if segmented else selection["intervals"][0]
     params = dict(source["parameters"], task=task, strategy=strategy)
+    if source.get("sourceKind") == "private" and "transform" in params:
+        params["inputTransform"] = params["transform"]
+    audit_info = selection.get("audit") or {}
+    if audit_info.get("frequency"):
+        params["effectiveFrequency"] = audit_info["frequency"]
+    if audit_info.get("observationOrderUsed"):
+        params["calendarMode"] = "observation_order_unverified"
     units = dict(source["units"])
     if segmented:
         transform = "各连续区间内单独作一阶差分，未拟合模型"

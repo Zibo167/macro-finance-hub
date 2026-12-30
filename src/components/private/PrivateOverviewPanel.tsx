@@ -23,6 +23,8 @@ export function PrivateOverviewPanel({
   onActivity: () => void;
 }) {
   const [selectedMonth, setSelectedMonth] = useState("");
+  const [monthDraft, setMonthDraft] = useState("");
+  const [monthInputError, setMonthInputError] = useState("");
   const [overview, setOverview] = useState<PrivateOverview | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [overviewError, setOverviewError] = useState("");
@@ -104,6 +106,21 @@ export function PrivateOverviewPanel({
     });
   }, [catalog, recordKind, freqFilter, topicFilter, searchText]);
 
+  const latestAvailableMonth = overview?.availableMonths[0] ?? "";
+  const yearAgoMonth = useMemo(() => {
+    const anchor = selectedMonth || latestAvailableMonth;
+    if (!/^\d{4}-\d{2}$/.test(anchor)) return "";
+    const target = `${String(Number(anchor.slice(0, 4)) - 1).padStart(4, "0")}-${anchor.slice(5, 7)}`;
+    return overview?.availableMonths.includes(target) ? target : "";
+  }, [selectedMonth, latestAvailableMonth, overview]);
+  const recentMonths = useMemo(() => (overview?.availableMonths ?? []).slice(0, 12), [overview]);
+
+  function jumpToMonth(next: string) {
+    setMonthInputError("");
+    setSelectedMonth(next);
+    setMonthDraft(next);
+  }
+
   return (
     <div className="private-stack tabular-nums">
       <section className="data-panel">
@@ -116,21 +133,70 @@ export function PrivateOverviewPanel({
                 : "默认逐项展示各自最新观察月及上一个日历月值（不同指标最新月份可能不同）；横向比较请切换上方统一观察月。"}
             </p>
           </div>
-          <label className="private-month-picker">
-            <CalendarDays size={15} strokeWidth={1.65} />
-            <span>观察月模式</span>
-            <select
-              aria-label="月度概览观察月选择"
-              value={selectedMonth}
-              onChange={event => setSelectedMonth(event.target.value)}
+          <div className="private-compare-controls">
+            <label className="private-month-picker">
+              <CalendarDays size={15} strokeWidth={1.65} />
+              <span>观察月模式</span>
+              <select
+                aria-label="月度概览观察月选择"
+                value={selectedMonth}
+                onChange={event => jumpToMonth(event.target.value)}
+              >
+                <option value="">各自最新观察月（默认）</option>
+                {(overview?.availableMonths ?? []).map(month => (
+                  <option key={month} value={month}>统一月份 · {month}</option>
+                ))}
+              </select>
+            </label>
+            <form
+              className="private-range-form"
+              onSubmit={event => {
+                event.preventDefault();
+                const text = monthDraft.trim();
+                if (!text) {
+                  jumpToMonth("");
+                  return;
+                }
+                if (!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(text) || text === "0001-01") {
+                  setMonthInputError("请输入合法的 YYYY-MM 年月，例如 2025-12。");
+                  return;
+                }
+                jumpToMonth(text);
+              }}
             >
-              <option value="">各自最新观察月（默认）</option>
-              {(overview?.availableMonths ?? []).map(month => (
-                <option key={month} value={month}>统一月份 · {month}</option>
-              ))}
-            </select>
-          </label>
+              <input
+                type="text"
+                aria-label="直接输入观察年月"
+                placeholder="键入年月如 2025-12"
+                value={monthDraft}
+                onChange={e => { setMonthInputError(""); setMonthDraft(e.target.value); }}
+              />
+              <button type="submit" className="data-link">跳转</button>
+            </form>
+            <div className="private-row-actions" role="group" aria-label="观察月快捷切换">
+              <button type="button" className="private-mini-btn" disabled={!selectedMonth} onClick={() => jumpToMonth("")}>
+                返回最新期
+              </button>
+              {yearAgoMonth && (
+                <button type="button" className="private-mini-btn" onClick={() => jumpToMonth(yearAgoMonth)}>
+                  上年同期 ({yearAgoMonth})
+                </button>
+              )}
+              {recentMonths.length > 1 && (
+                <button
+                  type="button"
+                  className="private-mini-btn"
+                  onClick={() => jumpToMonth(recentMonths[recentMonths.length - 1])}
+                >
+                  近一年起点 ({recentMonths[recentMonths.length - 1]})
+                </button>
+              )}
+            </div>
+          </div>
         </div>
+        {monthInputError && (
+          <p className="data-error" role="alert"><TriangleAlert size={15} strokeWidth={1.65} />{monthInputError}</p>
+        )}
 
         {overviewError && (
           <p className="data-error" role="alert"><TriangleAlert size={15} strokeWidth={1.65} />{overviewError}</p>
@@ -287,7 +353,13 @@ export function PrivateOverviewPanel({
                         </span>
                       </td>
                       <td>{frequencyLabels[item.frequency]}</td>
-                      <td>{item.unit || "未标注"}</td>
+                      <td>
+                        {item.unit
+                          ? (/pmi|采购经理/i.test(`${item.code}${item.name}`) && item.unit === "%"
+                            ? `${item.unit}（扩散指数）`
+                            : item.unit)
+                          : "未标注（源目录留空）"}
+                      </td>
                       <td>{item.firstPeriod} 至 {item.lastPeriod}</td>
                       <td>{item.validCount}</td>
                       <td data-warn={item.gapSlots > 0 || undefined}>{item.gapSlots}</td>
