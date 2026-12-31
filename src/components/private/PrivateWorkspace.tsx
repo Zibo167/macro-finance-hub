@@ -10,8 +10,8 @@ import {
 } from "@/lib/private/client";
 import { privateTopics, type PrivateTopicId } from "@/lib/private/topics";
 import type {
-  PrivateAlignment, PrivateBaseMode, PrivateComparisonResult, PrivateEomMode, PrivateHealth,
-  PrivateOwnerSession, PrivateSeriesDetail, PrivateTransformMode,
+  PrivateAlignment, PrivateComparisonResult, PrivateCutoffMode, PrivateHealth,
+  PrivateOwnerSession, PrivateSeriesDetail,
 } from "@/lib/private/types";
 import {
   toPrivateWorkbenchSource, type PrivateWorkbenchOrigin, type PrivateWorkbenchSource,
@@ -35,6 +35,7 @@ function defaultCompareState(): PrivateCompareState {
   return {
     codes: [],
     align: "monthly_eom",
+    cutoffMode: "strict_obs_date",
     transform: "raw",
     baseMode: "first_valid",
     basePeriod: "",
@@ -349,12 +350,13 @@ export function PrivateWorkspace() {
 
   function handleSendDetailToModel(
     detail: PrivateSeriesDetail,
-    range?: { start?: string; end?: string },
+    range?: { start?: string; end?: string; cutoffMode?: PrivateCutoffMode },
   ) {
     try {
       setActionError("");
       setModelSource(toPrivateWorkbenchSource(detail, undefined, {
         kind: "detail",
+        cutoffMode: range?.cutoffMode ?? detail.cutoffMode ?? "strict_obs_date",
         start: range?.start,
         end: range?.end,
       }));
@@ -369,7 +371,7 @@ export function PrivateWorkspace() {
     overlayCode?: string,
     context?: Partial<Pick<
       PrivateWorkbenchOrigin,
-      "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
+      "cutoffMode" | "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
     >>,
   ) {
     try {

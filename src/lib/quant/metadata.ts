@@ -30,10 +30,18 @@ const provenance = z.object({
   asOf: z.string().nullable(),
 });
 export type Provenance = z.infer<typeof provenance>;
+const customSpreadDefinition = z.object({
+  unit: z.string().trim().min(1),
+  formula: z.string().trim().min(1),
+  transformation: z.string().trim().min(1),
+  riskNote: z.string().trim().min(1),
+});
 const spread = z.object({
   left: z.string(), right: z.string(), multiplier: z.union([z.literal(1), z.literal(100)]),
   unit: z.string(), transformation: z.string(), sample: interval.nullable(),
   columnId: z.string().optional(), title: z.string().optional(), aggregation: aggregation.optional(),
+  dimensionCompatible: z.boolean().optional(),
+  customDefinition: customSpreadDefinition.optional(),
 });
 const metric = provenance.partial().extend({
   kind: z.enum(["article", "policy", "simulation", "history", "upload", "private"]),
@@ -130,7 +138,25 @@ export function derivedId(left: string, right: string) {
   return `derived_${left}_minus_${right}`;
 }
 
+// The dashboard and both reproduction scripts implement ordered subtraction only.
+export function matchesSpreadFormula(formula: string, left: string, right: string) {
+  const text = formula.trim();
+  return text.startsWith(left) && text.endsWith(right)
+    && /^[-−]$/.test(text.slice(left.length, -right.length).trim());
+}
+
+export function isBlockedSpread(spread: SpreadDefinition, units: Record<string, string> = {}) {
+  const { left, right, customDefinition: custom } = spread;
+  const mismatch = (units[left] ?? "").trim() !== (units[right] ?? "").trim();
+  if (!mismatch && spread.dimensionCompatible !== false && !custom) return false;
+  return !custom || spread.dimensionCompatible !== false || spread.multiplier !== 1
+    || !custom.unit.trim() || custom.unit.trim() !== spread.unit
+    || !custom.transformation.trim() || !custom.riskNote.trim()
+    || !matchesSpreadFormula(custom.formula, left, right);
+}
+
 export function spreadSeries(rows: readonly MacroRow[], definition: SpreadDefinition, metadata?: MetricMetadata) {
+  if (isBlockedSpread(definition, metadata?.units)) return rows.map(() => null);
   const { left, right, multiplier } = definition;
   const grouped = new Map(metadata?.coverage?.map(item => [item.period, item]));
   const mode = metadata?.aggregation ?? definition.aggregation;
@@ -224,7 +250,8 @@ export function withSample(metadata: MetricMetadata, rows: readonly MacroRow[]):
   if (metadata.spread) {
     const { left, right, multiplier } = metadata.spread;
     if (result.formulaId) result.formulaId = derivedId(left, right);
-    result.spread = { ...metadata.spread, sample: sampleRange(rows.filter(({ values }) =>
+    result.spread = { ...metadata.spread, sample: isBlockedSpread(metadata.spread, metadata.units)
+      ? null : sampleRange(rows.filter(({ values }) =>
       spreadValue(values[left], values[right], multiplier) !== null)) };
   }
   return result;

@@ -7,10 +7,12 @@ import type { EngineStatus, ModelIssue, ModelRequest } from "@/lib/pyodide/types
 import {
   PrivateApiError, comparePrivateSeries, fetchPrivateCatalog, fetchPrivateSeries,
 } from "@/lib/private/client";
-import type { PrivateAlignment, PrivateSeriesMeta, PrivateTransformMode } from "@/lib/private/types";
+import type {
+  PrivateAlignment, PrivateCutoffMode, PrivateSeriesMeta, PrivateTransformMode,
+} from "@/lib/private/types";
 import { toPrivateWorkbenchSource, type PrivateWorkbenchSource } from "@/lib/private/workbenchAdapter";
 import { ModelPanel } from "@/components/workbench/ModelPanel";
-import { frequencyLabels, transformLabels, validatePrivateDateRange } from "./format";
+import { cutoffModeLabels, frequencyLabels, transformLabels, validatePrivateDateRange } from "./format";
 
 type LoaderAlign = "original" | Exclude<PrivateAlignment, "raw_overlay">;
 
@@ -36,6 +38,7 @@ export function PrivateEconometricsPanel({
   });
   const [draftStart, setDraftStart] = useState<string>(() => source?.origin.start ?? "");
   const [draftEnd, setDraftEnd] = useState<string>(() => source?.origin.end ?? "");
+  const [cutoffMode, setCutoffMode] = useState<PrivateCutoffMode>(() => source?.origin.cutoffMode ?? "strict_obs_date");
   const [transform, setTransform] = useState<PrivateTransformMode>(() => source?.origin.transform ?? "raw");
   const [activeTarget, setActiveTarget] = useState<string | undefined>(() => source?.data.columns[0]);
   const [activeGroup, setActiveGroup] = useState<string[]>(() => (source?.data.columns ?? []).slice(0, 4));
@@ -76,6 +79,7 @@ export function PrivateEconometricsPanel({
     );
     setDraftStart(source.origin.start ?? "");
     setDraftEnd(source.origin.end ?? "");
+    setCutoffMode(source.origin.cutoffMode ?? "strict_obs_date");
     setTransform(source.origin.transform);
     setConfirmFullHistory(false);
 
@@ -120,6 +124,7 @@ export function PrivateEconometricsPanel({
     opts?: {
       start?: string;
       end?: string;
+      cutoffMode?: PrivateCutoffMode;
       transform?: PrivateTransformMode;
       forceFullHistory?: boolean;
     },
@@ -137,6 +142,7 @@ export function PrivateEconometricsPanel({
       return;
     }
     const nextTransform = opts?.transform ?? transform;
+    const nextCutoffMode = opts?.cutoffMode ?? cutoffMode;
     const controller = new AbortController();
     modelLoad.current = controller;
     setLoadingData(true);
@@ -148,13 +154,18 @@ export function PrivateEconometricsPanel({
       if (codes.length === 1 && (nextAlign === "original" || nextAlign === "exact") && nextTransform === "raw") {
         const detail = await fetchPrivateSeries(
           codes[0],
-          { start: check.start, end: check.end },
+          {
+            start: check.start,
+            end: check.end,
+            ...(nextCutoffMode !== "strict_obs_date" ? { cutoffMode: nextCutoffMode } : {}),
+          },
           controller.signal,
         );
         if (controller.signal.aborted) return;
         onActivity();
         prepared = toPrivateWorkbenchSource(detail, undefined, {
           kind: "loader",
+          cutoffMode: nextCutoffMode,
           start: check.start,
           end: check.end,
         });
@@ -167,6 +178,7 @@ export function PrivateEconometricsPanel({
             start: check.start,
             end: check.end,
             align: reqAlign,
+            ...(nextCutoffMode !== "strict_obs_date" ? { cutoffMode: nextCutoffMode } : {}),
             normalize: nextTransform === "index100",
             ...(nextTransform !== "raw" ? {
               transform: nextTransform,
@@ -182,6 +194,7 @@ export function PrivateEconometricsPanel({
         onActivity();
         prepared = toPrivateWorkbenchSource(comparison, undefined, {
           kind: "loader",
+          cutoffMode: nextCutoffMode,
           start: check.start,
           end: check.end,
           baseMode: source?.origin.baseMode,
@@ -240,6 +253,7 @@ export function PrivateEconometricsPanel({
       || (draftStart.trim() || undefined) !== source.origin.start
       || (draftEnd.trim() || undefined) !== source.origin.end
       || align !== source.origin.align
+      || cutoffMode !== source.origin.cutoffMode
       || transform !== source.origin.transform
     ),
   );
@@ -322,6 +336,19 @@ export function PrivateEconometricsPanel({
                 <option value="raw">原值</option>
                 <option value="delta">较基期变化</option>
                 <option value="index100">基期 = 100</option>
+              </select>
+            </label>
+            <label className="private-align-field">
+              <span>样本截止口径</span>
+              <select
+                aria-label="入模样本截止口径"
+                value={cutoffMode}
+                disabled={busy || loadingData}
+                onChange={event => setCutoffMode(event.target.value as PrivateCutoffMode)}
+              >
+                {(Object.entries(cutoffModeLabels) as [PrivateCutoffMode, string][]).map(([key, label]) => (
+                  <option key={key} value={key}>{label}</option>
+                ))}
               </select>
             </label>
           </div>
@@ -450,10 +477,14 @@ export function PrivateEconometricsPanel({
             <span className="meta">
               {source.data.rows[0]?.date ?? "—"} 至 {source.data.rows.at(-1)?.date ?? "—"} ·
               {" "}{source.data.rows.length} 期 × {source.data.columns.length} 列 ·
-              {" "}{transformLabels[source.origin.transform]}
+              {" "}{transformLabels[source.origin.transform]} ·
+              {" "}{cutoffModeLabels[source.origin.cutoffMode]}
               {source.origin.start || source.origin.end
                 ? ` · 筛选区间 ${source.origin.start ?? "起点"}..${source.origin.end ?? "终点"}`
                 : " · 全区间"}
+              {source.origin.snapshot?.snapshotId
+                ? ` · 快照 ${source.origin.snapshot.snapshotId.slice(0, 20)}`
+                : ""}
             </span>
           </div>
           <ModelPanel

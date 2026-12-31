@@ -103,6 +103,41 @@ describe("D1 · 来源、区间、单位及派生列", () => {
     expect(() => prepareWorkbenchDataset(conflict, included)).toThrow("重名");
   });
 
+  it("P1-05 · 异量纲指标默认禁止直接相减并送入工作台，显式自定义定义须附带风险标记", async () => {
+    const cn10y = rates.columns.find(c => c.key === "cn_10y")!;
+    const usdcny = rates.columns.find(c => c.key === "usdcny")!;
+    const blocked = spreadDefinition(cn10y, usdcny);
+    expect(blocked.dimensionCompatible).toBe(false);
+    expect(dashboardSpread(usRates.rows, blocked, usRates.metadata).latest).toBeNull();
+    const blockedRaw = prepareWorkbenchDataset(usRates, { includeSpread: false, spread: blocked });
+    expect(() => spreadReproductionCode(blockedRaw)).toThrow("异量纲");
+    expect(() => prepareWorkbenchDataset(usRates, { includeSpread: true, spread: blocked })).toThrow("异量纲");
+    expect(() => createDashboardTransfer(rates, usRates, { includeSpread: true, spread: blocked })).toThrow("异量纲");
+
+    // 原始 8 列不带入异量纲差值时仍可正常传数
+    const rawOnly = createDashboardTransfer(rates, usRates, { includeSpread: false, spread: blocked });
+    const restoredRaw = await restoreDashboardTransfer(rawOnly, [usRates]);
+    expect(restoredRaw.data.columns).toHaveLength(8);
+
+    // 显式提供自定义单位、公式、变换与风险标记时允许并完整保留风险元数据
+    const custom = spreadDefinition(cn10y, usdcny, false, {
+      unit: "自定义组合单位",
+      formula: "cn_10y - usdcny",
+      transformation: "探索性显式定义",
+      riskNote: "异量纲组合风险标记",
+    });
+    const withCustom = prepareWorkbenchDataset(usRates, { ...selected, includeSpread: true, spread: custom });
+    expect(withCustom.columns).toHaveLength(9);
+    const csv = serializeDatasetToCsv(withCustom);
+    expect(() => parseMacroCsv(csv.replace('"dimensionCompatible":false', '"dimensionCompatible":true'))).toThrow("异量纲");
+    expect(() => parseMacroCsv(csv.replaceAll("cn_10y - usdcny", "cn_10y / usdcny"))).toThrow("异量纲");
+    expect(withCustom.metadata?.spread?.customDefinition?.riskNote).toBe("异量纲组合风险标记");
+    const transferred = createDashboardTransfer(rates, usRates, { ...selected, includeSpread: true, spread: custom });
+    const restoredCustom = await restoreDashboardTransfer(transferred, [usRates]);
+    expect(restoredCustom.data.columns).toHaveLength(9);
+    expect(restoredCustom.data.metadata?.spread?.customDefinition?.riskNote).toBe("异量纲组合风险标记");
+  });
+
   it("同月不同源互不污染，历史月均不允许用月末收益率替换配对均值", () => {
     const us = treasuryDataset(snapshot, "eom", true);
     const cn = monetaryDataset(snapshot, "m1_2025", "2026-01-15", true);

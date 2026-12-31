@@ -7,10 +7,11 @@ import {
   computeCorrelationDetails, computeSeriesStats, prepareWorkbenchDataset, type MacroDataset, type MacroRow,
 } from "@/lib/quant/csv";
 import {
-  dashboardSpread, spreadDefinition, spreadReproductionCode, type DatasetMeta, type MacroColumn,
+  areUnitsCompatible, dashboardSpread, isCrossCountryRateSpread, isSameCountryTermSpread,
+  spreadDefinition, spreadReproductionCode, type DatasetMeta, type MacroColumn,
 } from "@/lib/quant/datasets";
 import { compareCurveSlope } from "@/lib/quant/monetary";
-import type { MetricMetadata, SpreadDefinition } from "@/lib/quant/metadata";
+import { isBlockedSpread, matchesSpreadFormula, type MetricMetadata, type SpreadDefinition } from "@/lib/quant/metadata";
 import { Correlation, DataTables } from "./DataTables";
 import { numberText, ratioText } from "./format";
 
@@ -146,13 +147,25 @@ export function Analysis({
     const pair = meta.defaultSpread;
     return pair ? spreadDefinition(lookup(pair[0]), lookup(pair[1])) : undefined;
   });
+  const [customUnit, setCustomUnit] = useState("");
+  const [customFormula, setCustomFormula] = useState("");
+  const [customTransform, setCustomTransform] = useState("");
+  const [customRisk, setCustomRisk] = useState("");
+  const [customFormError, setCustomFormError] = useState("");
   const definition = metadata?.spread ?? localSpread;
   const a = definition ? lookup(definition.left) : primary;
   const b = definition ? lookup(definition.right) : null;
+  const unitsCompatible = !b || areUnitsCompatible(a, b);
+  const rawDiffBlocked = Boolean(b && definition && isBlockedSpread(definition, { [a.key]: a.unit, [b.key]: b.unit }));
+  const customSpreadActive = !rawDiffBlocked && Boolean(definition?.customDefinition);
+  const pairColumns = customSpreadActive ? columns.filter(c => c.key !== definition?.columnId) : columns;
   const stats = useMemo(() => columns.map(c =>
     computeSeriesStats(rows.map(row => row.values[c.key]))), [columns, rows]);
-  const contiguous = !breakBeforeDates?.size && (dataset?.audit.after.gapCount ?? 0) === 0;
-  const gapMonths = dataset?.audit.after.gapCount ?? (breakBeforeDates?.size ?? 0);
+  // Keep calendar gaps even when the last observation is not yet published.
+  const calendarGaps = dataset?.audit.before.gapCount ?? 0;
+  const visibleBreak = breakBeforeDates && rows.some((row, i) => i > 0 && breakBeforeDates.has(row.date));
+  const contiguous = !visibleBreak && !calendarGaps && !dataset?.audit.after.gapCount;
+  const gapMonths = dataset?.audit.frequency === "monthly" ? calendarGaps : 0;
   const corrDetails = useMemo(
     () => computeCorrelationDetails(columns.map(c => c.key), rows, contiguous),
     [columns, rows, contiguous],
@@ -169,9 +182,9 @@ export function Analysis({
   const isGrowthSpread = Boolean(b && [a, b].every(c => /^(?:cn_)?m[12]_yoy$/.test(c.key)));
   const inBps = definition?.multiplier === 100;
   const unit = definition?.unit ?? "原值";
-  const spread = useMemo(() => definition ? dashboardSpread(rows, definition, metadata) :
+  const spread = useMemo(() => (definition && !rawDiffBlocked) ? dashboardSpread(rows, definition, metadata) :
     { values: [], latest: null, negativeRatio: null, mean: null, min: null, max: null, metadata },
-  [definition, rows, metadata]);
+  [definition, rawDiffBlocked, rows, metadata]);
   const effectiveMetadata = spread.metadata ?? metadata;
   const firstValidIndex = spread.values.findIndex(v => v !== null);
   const lastValidIndex = spread.values.findLastIndex(v => v !== null);
@@ -217,8 +230,11 @@ export function Analysis({
   const spreadDigits = unit === "bp"
     ? (spreadKind === "history" || metadata?.verifiedAgainstSnapshot ? 2 : isGrowthSpread ? 0 : 1)
     : Math.max(a.digits, b?.digits ?? 0);
-  const reversedTreasuries = (a.key === "us_2y" && b?.key === "us_10y") || (a.key === "ust_2y_pct" && b?.key === "ust_10y_pct");
-  const invertLabel = a.isRate && b?.isRate && !reversedTreasuries ? "倒挂占比" : "负值占比";
+  const invertLabel = b && isSameCountryTermSpread(a, b)
+    ? "倒挂占比"
+    : b && isCrossCountryRateSpread(a, b)
+      ? `负利差占比（${a.label} < ${b.label}）`
+      : "负值占比";
 
   // The inverse pair and cross-country spreads do not measure the long-minus-short curve slope.
   const rangeSlopeDelta = isTreasurySlope && firstValidIndex >= 0 && lastValidIndex > firstValidIndex
@@ -234,7 +250,7 @@ export function Analysis({
     : numberText(changeBps, spreadKind === "history" ? 2 : 1, true);
 
   const spreadCode = useMemo(() => {
-    if (!dataset || !effectiveMetadata?.spread) return undefined;
+    if (!dataset || !effectiveMetadata?.spread || rawDiffBlocked) return undefined;
     try {
       const targetData = includeSpread && definition
         ? prepareWorkbenchDataset({ ...dataset, metadata: effectiveMetadata }, { includeSpread: true, spread: definition })
@@ -243,14 +259,19 @@ export function Analysis({
     } catch {
       return undefined;
     }
-  }, [dataset, effectiveMetadata, includeSpread, definition]);
+  }, [dataset, effectiveMetadata, includeSpread, definition, rawDiffBlocked]);
 
   function changeSeries(next: MacroColumn[]) {
     if (benchmark === next[0]) setBenchmarkKey(primary.key);
     setSelectedKeys(next.map(c => c.key));
   }
 
-  function changePair(left: MacroColumn, right: MacroColumn, scale?: boolean) {
+  function changePair(
+    left: MacroColumn,
+    right: MacroColumn,
+    scale?: boolean,
+    customDef?: SpreadDefinition["customDefinition"],
+  ) {
     const swapped = left === right && Boolean(b);
     const next: [MacroColumn, MacroColumn] = swapped ? [b!, a] : [left, right];
     const nextGrowth = [next[0], next[1]].every(c => /^(?:cn_)?m[12]_yoy$/.test(c.key));
@@ -258,8 +279,27 @@ export function Analysis({
       ? scale
       : swapped ? inBps
       : nextGrowth ? false : (next[0].unit === "%" && next[1].unit === "%");
-    const nextDef = spreadDefinition(next[0], next[1], nextScale);
+    setCustomFormError("");
+    const nextDef = spreadDefinition(next[0], next[1], nextScale, customDef);
     (onSpreadChange ?? setLocalSpread)(metadata?.aggregation ? { ...nextDef, aggregation: metadata.aggregation } : nextDef);
+  }
+
+  function applyCustomCrossDimension() {
+    if (!b) return;
+    if (!customUnit.trim() || !customFormula.trim() || !customTransform.trim() || !customRisk.trim()) {
+      setCustomFormError("启用异量纲自定义组合必须完整填写显式单位、经济公式、变换说明与风险标记。");
+      return;
+    }
+    if (!matchesSpreadFormula(customFormula, a.key, b.key)) {
+      setCustomFormError(`当前仅计算 ${a.key} - ${b.key}，不执行其他公式或额外变换。`);
+      return;
+    }
+    changePair(a, b, false, {
+      unit: customUnit.trim(),
+      formula: customFormula.trim(),
+      transformation: customTransform.trim(),
+      riskNote: customRisk.trim(),
+    });
   }
 
   return (
@@ -273,14 +313,23 @@ export function Analysis({
         </div>
         <div>
           <dt>{b ? <a href="#spread">{a.label} − {b.label}<ArrowDownRight size={15} strokeWidth={1.65} /></a> : "双变量利差"}</dt>
-          <dd data-negative={spread.latest !== null && spread.latest < 0}>
-            <strong>{numberText(spread.latest, spreadDigits, true)}</strong> {b && unit}
+          <dd data-negative={!rawDiffBlocked && spread.latest !== null && spread.latest < 0}>
+            {rawDiffBlocked ? (
+              <strong>已阻止（异量纲）</strong>
+            ) : (
+              <><strong>{numberText(spread.latest, spreadDigits, true)}</strong> {b && unit}</>
+            )}
           </dd>
           <dd>
-            {b ? (
+            {rawDiffBlocked ? (
+              <span className="card-meta-stack">
+                <span>{a.unit || "未标注"} 与 {b?.unit || "未标注"} 不可直接原值相减</span>
+                <ScopeTag label="默认阻断 · 禁入模型" kind="upload" />
+              </span>
+            ) : b ? (
               <span className="card-meta-stack">
                 <span>{invertLabel}　{ratioText(spread.negativeRatio)}</span>
-                <ScopeTag label={spreadScopeLabel} kind={spreadKind} />
+                <ScopeTag label={customSpreadActive ? `自定义异量纲（含风险标记） · ${spreadEnd}` : spreadScopeLabel} kind={spreadKind} />
               </span>
             ) : "需至少两个指标"}
           </dd>
@@ -342,9 +391,9 @@ export function Analysis({
               </div>
             )}
             <div className="data-pair">
-              <Indicator label="指标 A" column={a} columns={columns} onSelect={item => changePair(item, b)} />
+              <Indicator label="指标 A" column={a} columns={pairColumns} onSelect={item => changePair(item, b)} />
               <span>−</span>
-              <Indicator label="指标 B" column={b} columns={columns} onSelect={item => changePair(a, item)} />
+              <Indicator label="指标 B" column={b} columns={pairColumns} onSelect={item => changePair(a, item)} />
               <button type="button" aria-label="交换指标 A 和 B" title="交换指标" onClick={() => changePair(b, a, inBps)}>
                 <ArrowLeftRight size={16} strokeWidth={1.65} />
               </button>
@@ -356,35 +405,97 @@ export function Analysis({
               )}
             </div>
           </div>
-          <div className="data-spread">
-            <span>区间均值 <b>{numberText(spread.mean, spreadDigits)} {unit}</b></span>
-            <span>最低 <b>{numberText(spread.min, spreadDigits)} {unit}</b></span>
-            <span>最高 <b>{numberText(spread.max, spreadDigits)} {unit}</b></span>
-            <span>{invertLabel} <b>{ratioText(spread.negativeRatio)}</b></span>
-            {rangeSlopeDelta && (
-              <span>
-                {spreadEnd} 较 {rangeSlopeDelta.baseline.label} <b>{changeText} bp（{rangeSlopeDelta.direction}）</b>
-              </span>
-            )}
-          </div>
-          <div className="spread-plot">
-            <EChartsClient label={`${a.label}减${b.label}，蓝色为正，红色为负`} option={spreadOption} />
-          </div>
-          <div className="lab-note">
-            {spread.latest === null ? "所选区间没有两列同时有效的观测。" :
-              inBps ? "两列按原始百分数相减并一次性乘以 100 换算为 bp（切换单位始终从原始两列重算，不重复乘 100）。占比只计两列均有效的期数。" :
-              isGrowthSpread ? "按原始百分数逐期相减，单位为个百分点（可切换 bp 查看 ×100 等价表达）。占比只计两列均有效的期数。" :
-              "按原值逐期相减。不同单位的差值仅供对照，占比只计两列均有效的期数。"}
-            {meta.frequency === "custom" && !bothPercent && (
-              <label><input type="checkbox" checked={inBps} onChange={event => changePair(a, b, event.target.checked)} /> 两列均为百分数，换算为 bp</label>
-            )}
-          </div>
-          <MetadataDrawer
-            metadata={effectiveMetadata}
-            summary="展开口径参数、生成假设与 Python 复现脚本"
-            code={spreadCode}
-            compact
-          />
+          {rawDiffBlocked ? (
+            <div className="wb-callout-warn" role="alert">
+              <div className="wb-callout-head">
+                <TriangleAlert size={15} strokeWidth={1.65} />
+                <strong>异量纲原值相减已默认阻止（不可直接送入计量建模）</strong>
+              </div>
+              <p>
+                <strong>{a.label}</strong>（单位：{a.unit || "未标注"}）与 <strong>{b.label}</strong>（单位：{b.unit || "未标注"}）量纲不同，
+                直接原值相减缺少明确经济学单位与解释。请改选同量纲指标；如确有特定自定义经济定义，须在下方显式声明单位、公式、变换与风险标记。
+              </p>
+              <details className="wb-issue-details">
+                <summary>高级：为特殊自定义指标显式声明单位、变换与公式（附带风险标记）</summary>
+                <div className="private-stack" style={{ marginTop: 10 }}>
+                  <label className="wb-field">
+                    显式输出单位
+                    <input type="text" aria-label="自定义输出单位" placeholder="如：自定义组合点数"
+                      value={customUnit} onChange={e => setCustomUnit(e.target.value)} />
+                  </label>
+                  <label className="wb-field">
+                    经济公式定义（仅支持 {a.key} - {b.key}，不执行其他变换）
+                    <input type="text" aria-label="自定义经济公式" placeholder={`如：${a.key} - ${b.key}`}
+                      value={customFormula} onChange={e => setCustomFormula(e.target.value)} />
+                  </label>
+                  <label className="wb-field">
+                    变换与经济含义说明
+                    <input type="text" aria-label="自定义变换说明" placeholder="说明为何在当前口径下可作差及用途"
+                      value={customTransform} onChange={e => setCustomTransform(e.target.value)} />
+                  </label>
+                  <label className="wb-field">
+                    风险标记说明
+                    <input type="text" aria-label="自定义风险标记" placeholder="如：异量纲组合，仅作探索性对照，不代表同单位利差"
+                      value={customRisk} onChange={e => setCustomRisk(e.target.value)} />
+                  </label>
+                  {customFormError && <p className="data-error" role="alert">{customFormError}</p>}
+                  <div>
+                    <button type="button" className="data-link" onClick={applyCustomCrossDimension}>
+                      确认启用显式自定义组合（保留风险标记）
+                    </button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          ) : (
+            <>
+              {customSpreadActive && definition?.customDefinition && (
+                <aside className="wb-callout-warn" role="note">
+                  <div className="wb-callout-head">
+                    <TriangleAlert size={15} strokeWidth={1.65} />
+                    <strong>异量纲自定义组合（保留风险标记）</strong>
+                  </div>
+                  <p>
+                    公式：{definition.customDefinition.formula} · 单位：{definition.customDefinition.unit} ·
+                    变换：{definition.customDefinition.transformation} · 风险：{definition.customDefinition.riskNote}
+                  </p>
+                  <button type="button" className="data-link" onClick={() => changePair(a, b, false)}>
+                    撤销自定义定义并恢复默认阻止
+                  </button>
+                </aside>
+              )}
+              <div className="data-spread">
+                <span>区间均值 <b>{numberText(spread.mean, spreadDigits)} {unit}</b></span>
+                <span>最低 <b>{numberText(spread.min, spreadDigits)} {unit}</b></span>
+                <span>最高 <b>{numberText(spread.max, spreadDigits)} {unit}</b></span>
+                <span>{invertLabel} <b>{ratioText(spread.negativeRatio)}</b></span>
+                {rangeSlopeDelta && (
+                  <span>
+                    {spreadEnd} 较 {rangeSlopeDelta.baseline.label} <b>{changeText} bp（{rangeSlopeDelta.direction}）</b>
+                  </span>
+                )}
+              </div>
+              <div className="spread-plot">
+                <EChartsClient label={`${a.label}减${b.label}，蓝色为正，红色为负`} option={spreadOption} />
+              </div>
+              <div className="lab-note">
+                {spread.latest === null ? "所选区间没有两列同时有效的观测。" :
+                  inBps ? "两列按原始百分数相减并一次性乘以 100 换算为 bp（切换单位始终从原始两列重算，不重复乘 100）。占比只计两列均有效的期数。" :
+                  isGrowthSpread ? "按原始百分数逐期相减，单位为个百分点（可切换 bp 查看 ×100 等价表达）。占比只计两列均有效的期数。" :
+                  customSpreadActive ? "按显式自定义异量纲公式逐期计算，已保留风险标记。占比只计两列均有效的期数。" :
+                  "按同单位原值逐期相减，占比只计两列均有效的期数。"}
+                {meta.frequency === "custom" && !bothPercent && unitsCompatible && (
+                  <label><input type="checkbox" checked={inBps} onChange={event => changePair(a, b, event.target.checked)} /> 两列均为百分数，换算为 bp</label>
+                )}
+              </div>
+              <MetadataDrawer
+                metadata={effectiveMetadata}
+                summary="展开口径参数、生成假设与 Python 复现脚本"
+                code={spreadCode}
+                compact
+              />
+            </>
+          )}
         </section>
       )}
       <Correlation
@@ -394,6 +505,7 @@ export function Analysis({
         details={corrDetails}
         contiguous={contiguous}
         gapMonths={gapMonths}
+        rowCount={rows.length}
       />
       <DataTables columns={columns} rows={rows} stats={stats} />
     </>

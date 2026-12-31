@@ -4,7 +4,8 @@ import { normalizeMetadata } from "../quant/metadata";
 import { auditTimeIndex, type CalendarOptions, type TimeFrequency } from "../quant/timeIndex";
 import type {
   PrivateAlignment, PrivateBaseMode, PrivateColumnTransformMeta, PrivateComparisonResult,
-  PrivateEomMode, PrivateFrequency, PrivateSeriesDetail, PrivateTransformMode,
+  PrivateCutoffMode, PrivateEomMode, PrivateFrequency, PrivateSeriesDetail,
+  PrivateSnapshotProvenance, PrivateTransformMode,
 } from "./types";
 
 type PrivateRow = MacroRow & { obsDates: Record<string, string | null> };
@@ -13,6 +14,7 @@ export type PrivateWorkbenchOrigin = {
   kind: "detail" | "comparison" | "overlay" | "loader";
   codes: string[];
   align: PrivateAlignment | "original";
+  cutoffMode: PrivateCutoffMode;
   start?: string;
   end?: string;
   transform: PrivateTransformMode;
@@ -22,6 +24,7 @@ export type PrivateWorkbenchOrigin = {
   excludeIncompleteMonth?: boolean;
   nativeFrequencies: Record<string, PrivateFrequency>;
   columnMeta?: Record<string, PrivateColumnTransformMeta>;
+  snapshot?: PrivateSnapshotProvenance;
 };
 
 export type PrivateWorkbenchSource = {
@@ -52,7 +55,7 @@ export function toPrivateWorkbenchSource(
   overlayCode?: string,
   context?: Partial<Pick<
     PrivateWorkbenchOrigin,
-    "kind" | "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
+    "kind" | "cutoffMode" | "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
   >>,
 ): PrivateWorkbenchSource {
   const comparison = "series" in input ? input : null;
@@ -100,6 +103,21 @@ export function toPrivateWorkbenchSource(
   const transform: PrivateTransformMode = comparison?.transform ?? (comparison?.normalized ? "index100" : "raw");
   const normalized = transform === "index100";
   const colMetaMap = comparison?.columnMeta;
+  const cutoffMode = input.cutoffMode ?? input.cutoffMeta?.mode ?? context?.cutoffMode ?? "strict_obs_date";
+  if ((context?.cutoffMode && context.cutoffMode !== cutoffMode)
+    || (input.cutoffMeta && input.cutoffMeta.mode !== cutoffMode)) {
+    throw new Error("返回的样本截止口径与请求不一致，请重新载入。");
+  }
+  const snapshot = input.snapshot;
+  const baseMode = transform === "raw" ? undefined : comparison?.baseMode ?? context?.baseMode ?? "first_valid";
+  const basePeriod = baseMode === "custom"
+    ? context?.basePeriod ?? colMetaMap?.[codes[0]]?.requestedBasePeriod ?? undefined : undefined;
+  const eomMode = monthly ? comparison.eomMode ?? context?.eomMode ?? "independent_eom" : undefined;
+  const excludeIncompleteMonth = monthly
+    ? comparison.excludeIncompleteMonth ?? context?.excludeIncompleteMonth ?? false : undefined;
+  const cutoffDesc = cutoffMode === "calendar_period_overlap"
+    ? "日历期间重叠浏览（非严格观察日截断）"
+    : "严格观察日期截断（未知观察日采用保守期间边界；仍不代表实时发布可得）";
 
   const transformDesc = transform === "index100"
     ? "基期指数（=100，未差分）"
@@ -108,9 +126,10 @@ export function toPrivateWorkbenchSource(
       : "保留原值（未差分）";
 
   const description = [...new Set([
-    "仅供本人事后研究，缺口不插补，历史实时可得性未经验证。",
+    "仅供本人事后研究，缺口不插补，历史实时可得性未经验证（point_in_time_ready = 0）。",
+    `截断口径：${cutoffDesc}。`,
     ...selected.flatMap(({ meta }) => meta.caveats),
-    ...(comparison?.warnings ?? []),
+    ...(input.warnings ?? []),
   ])].join(" ");
   const name = selected.map(({ meta }) => meta.name).join(" · ");
   const columns: DatasetMeta["columns"] = selected.map(({ meta }, index) => {
@@ -142,31 +161,42 @@ export function toPrivateWorkbenchSource(
       .join(",")
     : "";
 
+  const versionLabel = snapshot?.snapshotId
+    ? `${snapshot.snapshotId}${snapshot.contentDigest ? `@${snapshot.contentDigest.slice(0, 12)}` : ""}`
+    : "v3";
+
   const metadata = normalizeMetadata({
     kind: "private", sourceKind: "private", point_in_time: "unverified",
-    label: "私人研究 · " + name, source: "Choice 私人快照", version: "v3",
+    label: "私人研究 · " + name, source: "Choice 私人快照", version: versionLabel,
+    ...(snapshot?.snapshotId ? { snapshotId: snapshot.snapshotId } : {}),
+    ...(snapshot?.contentDigest ? { contentHash: snapshot.contentDigest } : {}),
+    retrievedAt: snapshot?.extractedAt ?? null,
     provider: [...new Set(selected.map(({ meta }) => meta.provider))].join("、"),
     parameters: {
       align: comparison?.align ?? "original",
+      cutoffMode,
+      ...(snapshot ? { snapshotId: snapshot.snapshotId, extractedAt: snapshot.extractedAt } : {}),
+      ...(snapshot?.contentDigest ? { snapshotDigest: snapshot.contentDigest } : {}),
       normalized: Number(normalized),
       transform,
       frequency: selected.map(({ meta }) => meta.frequency).join(","),
-      ...(comparison?.baseMode && transform !== "raw" ? { baseMode: comparison.baseMode } : {}),
+      ...(baseMode ? { baseMode } : {}),
+      ...(basePeriod ? { basePeriod } : {}),
       ...(baseSummary ? { basePeriods: baseSummary } : {}),
       ...(context?.start ? { filterStart: context.start } : {}),
       ...(context?.end ? { filterEnd: context.end } : {}),
-      ...(monthly ? {
-        eomMode: comparison.eomMode ?? "independent_eom",
-        excludeIncompleteMonth: Number(Boolean(comparison.excludeIncompleteMonth)),
+      ...(eomMode ? {
+        eomMode,
+        excludeIncompleteMonth: Number(excludeIncompleteMonth),
       } : {}),
     },
     units: Object.fromEntries(columns.map(column => [column.key, column.unit])),
     transformation: (monthly
-      ? comparison.eomMode === "last_common_date"
+      ? eomMode === "last_common_date"
         ? "日周频按月取最后共同观测日，季度仅列季末月"
         : "日周频按月取各列末个有效观测，季度仅列季末月"
       : "保留原观察期") +
-      "，" + transformDesc,
+      "，" + cutoffDesc + "，" + transformDesc,
     assumptions: description, observationDate: null,
     sample: rows.length ? { start: rows[0].date, end: rows[rows.length - 1].date, count: rows.length } : null,
   });
@@ -175,15 +205,17 @@ export function toPrivateWorkbenchSource(
     kind: context?.kind ?? (overlay ? "overlay" : comparison ? "comparison" : "detail"),
     codes: [...codes],
     align: comparison && !overlay ? comparison.align : "original",
+    cutoffMode,
     start: context?.start,
     end: context?.end,
     transform,
-    baseMode: context?.baseMode ?? comparison?.baseMode,
-    basePeriod: context?.basePeriod,
-    eomMode: context?.eomMode ?? comparison?.eomMode,
-    excludeIncompleteMonth: context?.excludeIncompleteMonth ?? comparison?.excludeIncompleteMonth,
+    baseMode,
+    basePeriod,
+    eomMode,
+    excludeIncompleteMonth,
     nativeFrequencies,
     columnMeta: colMetaMap,
+    snapshot,
   };
 
   return {

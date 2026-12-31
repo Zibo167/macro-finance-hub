@@ -189,7 +189,7 @@ def _query(repo: Repository, route: str, params: dict):
         _fields(params, {"kind", "topic", "frequency", "q", "batch"})
         return repo.list_catalog(**params)
     if route == "/series":
-        _fields(params, {"code", "start", "end", "limit"}, ("code",))
+        _fields(params, {"code", "start", "end", "limit", "cutoffMode"}, ("code",))
         if "limit" in params:
             if not re.fullmatch(r"[1-9][0-9]{0,4}", params["limit"]):
                 raise AuthError(400)
@@ -199,16 +199,15 @@ def _query(repo: Repository, route: str, params: dict):
         _fields(params, {"topic"}, ("topic",))
         return repo.get_topic_bundle(params["topic"])
     if route in ("/compare", "/export"):
-        allowed = {"codes", "start", "end", "align", "eomMode", "excludeIncompleteMonth"}
-        if route == "/compare":
-            allowed |= {"normalize", "transform", "baseMode", "basePeriod"}
+        allowed = {"codes", "start", "end", "align", "eomMode", "excludeIncompleteMonth",
+                   "normalize", "transform", "baseMode", "basePeriod", "cutoffMode"}
         _fields(params, allowed, ("codes",))
         codes = params["codes"]
         if (not isinstance(codes, list) or not 1 <= len(codes) <= 8
                 or any(not isinstance(c, str) or not c or len(c) > 128 for c in codes)
                 or len(set(codes)) != len(codes)
                 or any(k in params and not isinstance(params[k], str)
-                       for k in ("start", "end", "align", "transform", "baseMode", "basePeriod", "eomMode"))
+                       for k in ("start", "end", "align", "transform", "baseMode", "basePeriod", "eomMode", "cutoffMode"))
                 or type(params.get("normalize", False)) is not bool
                 or type(params.get("excludeIncompleteMonth", False)) is not bool):
             raise AuthError(400)

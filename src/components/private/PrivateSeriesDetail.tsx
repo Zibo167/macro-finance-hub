@@ -7,9 +7,9 @@ import {
 import type { EChartsOption } from "echarts";
 import { EChartsClient, ink } from "@/components/charts/EChartsClient";
 import { PrivateApiError, fetchPrivateSeries } from "@/lib/private/client";
-import type { PrivateSeriesDetail } from "@/lib/private/types";
+import type { PrivateCutoffMode, PrivateSeriesDetail } from "@/lib/private/types";
 import {
-  chartSlots, formatPercentile, formatPrivateNumber, frequencyLabels, validatePrivateDateRange,
+  chartSlots, cutoffModeLabels, formatPercentile, formatPrivateNumber, frequencyLabels, validatePrivateDateRange,
 } from "./format";
 import { usePrivateDownload } from "./usePrivateDownload";
 
@@ -92,7 +92,10 @@ export function PrivateSeriesDetailPanel({
   code: string;
   onClose: () => void;
   onAddCompare: (code: string) => void;
-  onSendModel: (detail: PrivateSeriesDetail, range?: { start?: string; end?: string }) => void;
+  onSendModel: (
+    detail: PrivateSeriesDetail,
+    range?: { start?: string; end?: string; cutoffMode?: PrivateCutoffMode },
+  ) => void;
   onAuthFailure: (message: string) => void;
   onActivity: () => void;
 }) {
@@ -102,6 +105,7 @@ export function PrivateSeriesDetailPanel({
   const [rangeError, setRangeError] = useState("");
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
+  const [cutoffMode, setCutoffMode] = useState<PrivateCutoffMode>("strict_obs_date");
   const [applied, setApplied] = useState<{ start?: string; end?: string }>({});
   const [page, setPage] = useState(0);
   const { exporting, download } = usePrivateDownload(detail, onActivity, onAuthFailure, setError);
@@ -111,7 +115,15 @@ export function PrivateSeriesDetailPanel({
     setDetail(null);
     setLoading(true);
     setError("");
-    fetchPrivateSeries(code, { start: applied.start, end: applied.end }, controller.signal)
+    fetchPrivateSeries(
+      code,
+      {
+        start: applied.start,
+        end: applied.end,
+        ...(cutoffMode !== "strict_obs_date" ? { cutoffMode } : {}),
+      },
+      controller.signal,
+    )
       .then(data => {
         if (controller.signal.aborted) return;
         setDetail(data);
@@ -130,7 +142,7 @@ export function PrivateSeriesDetailPanel({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [code, applied.start, applied.end, onAuthFailure, onActivity]);
+  }, [code, applied.start, applied.end, cutoffMode, onAuthFailure, onActivity]);
 
   const chartOption = useMemo(() => (detail ? buildDetailChartOption(detail) : null), [detail]);
 
@@ -210,11 +222,23 @@ export function PrivateSeriesDetailPanel({
               }}>全部区间</button>
             )}
           </form>
+          <label className="private-align-field">
+            <span>样本截止口径</span>
+            <select
+              aria-label="明细样本截止口径"
+              value={cutoffMode}
+              onChange={event => setCutoffMode(event.target.value as PrivateCutoffMode)}
+            >
+              {(Object.entries(cutoffModeLabels) as [PrivateCutoffMode, string][]).map(([key, label]) => (
+                <option key={key} value={key}>{label}</option>
+              ))}
+            </select>
+          </label>
           {detail && <div className="private-detail-actions">
             <button type="button" className="data-link" onClick={() => onAddCompare(detail.meta.code)}>
               <GitCompare size={15} strokeWidth={1.65} />加入对比
             </button>
-            <button type="button" className="data-link" onClick={() => onSendModel(detail, applied)}>
+            <button type="button" className="data-link" onClick={() => onSendModel(detail, { ...applied, cutoffMode })}>
               <Activity size={15} strokeWidth={1.65} />送入计量分析
             </button>
             <button
@@ -223,7 +247,13 @@ export function PrivateSeriesDetailPanel({
               disabled={exporting}
               title="仅限当前已登录本人会话导出 CSV"
               onClick={() => void download(
-                { codes: [detail.meta.code], ...applied, align: "exact" }, `private_${detail.meta.code}.csv`,
+                {
+                  codes: [detail.meta.code],
+                  ...applied,
+                  align: "exact",
+                  ...(cutoffMode !== "strict_obs_date" ? { cutoffMode } : {}),
+                },
+                `private_${detail.meta.code}.csv`,
               )}
             >
               <Download size={15} strokeWidth={1.65} />{exporting ? "导出中…" : "导出私人 CSV"}
@@ -263,10 +293,20 @@ export function PrivateSeriesDetailPanel({
             </div>
           )}
 
-          {(detail.meta.caveats.length > 0 || detail.meta.notes || detail.gaps.gapSlots > 0) && (
+          {(detail.meta.caveats.length > 0 || detail.meta.notes || detail.gaps.gapSlots > 0 || (detail.warnings?.length ?? 0) > 0 || detail.snapshot) && (
             <aside className="private-caveat-box">
               <Info size={15} strokeWidth={1.65} />
               <div>
+                <p>
+                  <strong>截断与快照口径：</strong>
+                  {cutoffModeLabels[detail.cutoffMode ?? cutoffMode]}
+                  {detail.cutoffMeta && detail.cutoffMeta.excludedByCutoffCount > 0
+                    ? `（已按截止边界排除 ${detail.cutoffMeta.excludedByCutoffCount} 条${detail.cutoffMeta.excludedUnknownObsDateCount > 0 ? `，含 ${detail.cutoffMeta.excludedUnknownObsDateCount} 条观察日未知保守排除` : ""}）`
+                    : ""}
+                  {detail.snapshot ? ` · 快照 ${detail.snapshot.snapshotId.slice(0, 28)}` : ""}
+                  {" · point_in_time_ready = 0"}
+                </p>
+                {detail.warnings?.map(item => <p key={item}>{item}</p>)}
                 {detail.meta.notes && <p><strong>指标备注：</strong>{detail.meta.notes}</p>}
                 {detail.meta.caveats.map(item => <p key={item}>{item}</p>)}
                 {detail.gaps.gapSlots > 0 && (

@@ -90,6 +90,19 @@ function computeGaps(points, freq) {
   return { gapSlots: missing.length, missingPeriods: missing };
 }
 
+// Keep the summation order and rounding identical to repository._stats.
+function compensatedSum(values) {
+  let total = 0;
+  let correction = 0;
+  for (const value of values) {
+    const updated = total + value;
+    correction += Math.abs(total) >= Math.abs(value)
+      ? (total - updated) + value : (value - updated) + total;
+    total = updated;
+  }
+  return total + correction;
+}
+
 function computeStats(points) {
   const samples = [];
   for (const pt of points) {
@@ -109,15 +122,9 @@ function computeStats(points) {
   let mean = null;
   let stdDev = null;
   if (n > 0) {
-    let sum = 0;
-    for (const v of samples) sum += v;
-    mean = sum / n;
+    mean = compensatedSum(samples) / n;
     if (n > 1) {
-      let sq = 0;
-      for (const v of samples) {
-        const d = v - mean;
-        sq += d * d;
-      }
+      const sq = compensatedSum(samples.map(v => (v - mean) * (v - mean)));
       stdDev = Math.sqrt(sq / (n - 1));
     }
   }
@@ -147,15 +154,12 @@ function computeStats(points) {
 }
 
 function toMonthly(points, freq, firstMonth, lastMonth) {
+  // Overlapping quarters still map only to in-range end-month buckets.
   const months = new Map();
   for (const pt of points) {
     const month = freq === "Q" ? bounds(pt.period)[1].slice(0, 7) : pt.period.slice(0, 7);
     if (month >= firstMonth && month <= lastMonth && (!months.has(month) || pt.value !== null)) {
-      months.set(month, {
-        ...pt,
-        period: month,
-        obsDate: pt.obsDate || (freq === "D" || freq === "W" ? pt.period : null),
-      });
+      months.set(month, { ...pt, period: month });
     }
   }
   return [...months.values()];
@@ -179,6 +183,37 @@ function deltaUnit(unit) {
   return unit || "较基期变化";
 }
 
+// Mirrors metrics_check.PAIRS, plus the two-stage earnings yield spread.
+const PAIRS = new Map([
+  ["cn_aaa_3y_gov_bp", ["cn_mtn_aaa_3y", "cn_gov_3y", 100]],
+  ["cn_aa_3y_gov_bp", ["cn_mtn_aa_3y", "cn_gov_3y", 100]],
+  ["cn_aa_aaa_bp", ["cn_mtn_aa_3y", "cn_mtn_aaa_3y", 100]],
+  ["cn_gov_30y_10y_bp", ["cn_gov_30y", "cn_gov_10y", 100]],
+  ["gl_brent_wti_usd", ["gl_brent_spot_month", "gl_wti_spot_month", 1]],
+  ["us_10y_2y_bp", ["us_ust_10y", "us_ust_2y", 100]],
+  ["cn_10y_1y_bp", ["cn_gov_10y", "cn_gov_1y", 100]],
+  ["cn_10y_2y_bp", ["cn_gov_10y", "cn_gov_2y", 100]],
+  ["cn_minus_us_10y_bp", ["cn_gov_10y", "us_ust_10y", 100]],
+  ["cn_m1_m2_pp", ["cn_m1_yoy", "cn_m2_yoy", 1]],
+  ["cn_cpi_ppi_pp", ["cn_cpi_yoy", "cn_ppi_yoy", 1]],
+  ["cn_orders_stock_pts", ["cn_pmi_new_orders", "cn_pmi_inventory", 1]],
+  ["cn_fiscal_growth_pp", ["cn_fiscal_exp_ytd_yoy", "cn_fiscal_rev_ytd_yoy", 1]],
+  ["us_10y_3m_bp", ["us_ust_10y", "us_ust_3m", 100]],
+  ["us_breakeven_10y_pp", ["us_ust_10y", "us_tips_10y", 1]],
+  ["us_cpi_core_pp", ["us_cpi_yoy", "us_core_cpi_yoy", 1]],
+  ["cn_lpr_5y_1y_bp", ["cn_lpr_5y", "cn_lpr_1y", 100]],
+  ["cn_hs300_ey_gov10_pp", ["cn_hs300_ey_pct", "cn_gov_10y", 1]],
+]);
+
+function exportColumn({ code, frequency, unit, recordType }, displayUnit) {
+  const column = { code, frequency, unit, displayUnit, recordType };
+  if (recordType === "derived" && PAIRS.has(code)) {
+    const [left, right, multiplier] = PAIRS.get(code);
+    column.formulaInputs = { legs: [left, right], multiplier, pairing: "same_obs_date" };
+  }
+  return column;
+}
+
 function csvCell(v) {
   if (v === null || v === undefined) return "";
   const s = String(v);
@@ -197,7 +232,7 @@ function unpackPoints(rawChunks) {
       }
       points.push({
         period: t[0],
-        obsDate: t[1] ?? null,
+        obsDate: t[1] === "" ? null : t[1] ?? null,
         value: val,
         publishDate: t[3] ?? null,
         flags: t[4] || "",
@@ -207,7 +242,31 @@ function unpackPoints(rawChunks) {
   return points;
 }
 
-function filterPoints(allPoints, meta, { start = null, end = null, limit = null, monthly = false } = {}) {
+const STRICT = "strict_obs_date";
+const OVERLAP = "calendar_period_overlap";
+
+function cutoffMetaFor(mode) {
+  if (mode !== STRICT && mode !== OVERLAP) throw new RepoError(400);
+  return {
+    mode, unknownObsDatePolicy: "conservative_period_bounds",
+    excludedByCutoffCount: 0, excludedUnknownObsDateCount: 0, pointInTimeReady: false,
+  };
+}
+
+function cutoffWarnings(meta, start, end) {
+  if (meta.mode === OVERLAP && (start || end)) {
+    return ["当前采用「日历期间重叠浏览」口径：只要月/季期间与起止区间重叠即纳入，不按观察日严格截断；如需严格截止请切换为「严格观察日期截断」。"];
+  }
+  const count = meta.excludedUnknownObsDateCount;
+  if (count) {
+    return [`严格观察日期截断已对缺少实际观察日的观测采用保守期末/期初边界，排除 ${count} 条可能越界的记录；严格观察日仍不代表实时发布可得（point_in_time_ready = 0）。`];
+  }
+  return [];
+}
+
+function filterPoints(allPoints, meta, {
+  start = null, end = null, limit = null, monthly = false, cutoff = cutoffMetaFor(STRICT),
+} = {}) {
   const first = start === null ? "0001-01-01" : bounds(start)[0];
   const last = end === null ? "9999-12-31" : bounds(end)[1];
   if (first > last) throw new RepoError(400);
@@ -218,7 +277,26 @@ function filterPoints(allPoints, meta, { start = null, end = null, limit = null,
   const lo = periodOfDate(first, freq);
   const hi = periodOfDate(last, freq);
 
-  let filtered = allPoints.filter((pt) => pt.period >= lo && pt.period <= hi);
+  let filtered = allPoints.filter((pt) => {
+    if (pt.period < lo || pt.period > hi) return false;
+    let range;
+    try {
+      range = bounds(pt.period);
+      if (periodOfDate(range[0], freq) !== pt.period) throw new RepoError(503);
+      if (pt.obsDate !== null) {
+        if (pt.obsDate.length !== 10) throw new RepoError(503);
+        range = bounds(pt.obsDate);
+      }
+    } catch {
+      throw new RepoError(503);
+    }
+    if (cutoff.mode === STRICT && (range[0] < first || range[1] > last)) {
+      cutoff.excludedByCutoffCount++;
+      if (pt.obsDate === null) cutoff.excludedUnknownObsDateCount++;
+      return false;
+    }
+    return true;
+  });
   if (limit !== null && filtered.length > limit) {
     filtered = filtered.slice(filtered.length - limit);
   }
@@ -232,34 +310,82 @@ export class D1Repository {
   constructor(db) {
     this.db = db;
     this._catalogCache = null;
+    this._pinnedSnapshot = null;
+  }
+
+  async _resolveSnapshot() {
+    // Cache the in-flight lookup too, so concurrent reads share the same pointer.
+    if (!this._pinnedSnapshot) {
+      this._snapshotLookup ??= this._readSnapshot();
+      this._pinnedSnapshot = await this._snapshotLookup;
+    }
+    return this._pinnedSnapshot;
+  }
+
+  async _readSnapshot() {
+    try {
+      const { results } = await this.db.prepare(
+        "SELECT key,value FROM private_meta WHERE key IN ('active_snapshot_id','snapshot_ready')",
+      ).all();
+      const meta = new Map(results.map(r => [r.key, r.value]));
+      if (meta.has("active_snapshot_id")) {
+        const snapshotId = meta.get("active_snapshot_id");
+        const row = await this.db.prepare(
+          "SELECT status,content_digest,created_at,verified_at FROM private_snapshots WHERE snapshot_id = ?",
+        ).bind(snapshotId).first();
+        if (row?.status !== "verified") throw new RepoError(503);
+        return { mode: "v2", snapshotId, contentDigest: row.content_digest,
+          createdAt: row.created_at, verifiedAt: row.verified_at };
+      }
+      if (meta.get("snapshot_ready") === "1") {
+        return { mode: "legacy", snapshotId: "legacy-v3", contentDigest: null, createdAt: null, verifiedAt: null };
+      }
+    } catch {
+      throw new RepoError(503);
+    }
+    throw new RepoError(503);
   }
 
   async snapshotReady() {
-    const row = await this.db
-      .prepare("SELECT value FROM private_meta WHERE key = 'snapshot_ready'")
-      .first();
-    return Boolean(row && row.value === "1");
+    try {
+      await this._resolveSnapshot();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _provenance() {
+    const { snapshotId, contentDigest } = await this._resolveSnapshot();
+    return { snapshotId, contentDigest, extractedAt: new Date().toISOString().slice(0, 19) + "Z" };
+  }
+
+  async _meta(key) {
+    const { mode, snapshotId } = await this._resolveSnapshot();
+    const row = mode === "v2"
+      ? await this.db.prepare("SELECT value FROM private_snapshot_meta_v2 WHERE snapshot_id = ? AND key = ?")
+        .bind(snapshotId, key).first()
+      : await this.db.prepare("SELECT value FROM private_meta WHERE key = ?").bind(key).first();
+    if (!row) throw new RepoError(503);
+    return JSON.parse(row.value);
   }
 
   async _loadCatalog() {
     if (this._catalogCache) return this._catalogCache;
-    const rowsRes = await this.db
-      .prepare("SELECT meta_json FROM private_catalog ORDER BY CASE record_type WHEN 'raw' THEN 0 ELSE 1 END, code ASC")
-      .all();
-    const rows = rowsRes.results || [];
-    if (rows.length > 0) {
-      this._catalogCache = rows.map((r) => withUnitCaveats(JSON.parse(r.meta_json)));
-      return this._catalogCache;
-    }
-    const row = await this.db
-      .prepare("SELECT value FROM private_meta WHERE key = 'catalog'")
-      .first();
-    if (!row) throw new RepoError(503);
-    this._catalogCache = JSON.parse(row.value).map(withUnitCaveats);
+    const { mode, snapshotId } = await this._resolveSnapshot();
+    const order = " ORDER BY CASE record_type WHEN 'raw' THEN 0 ELSE 1 END, code ASC";
+    const stmt = mode === "v2"
+      ? this.db.prepare("SELECT meta_json FROM private_catalog_v2 WHERE snapshot_id = ?" + order).bind(snapshotId)
+      : this.db.prepare("SELECT meta_json FROM private_catalog" + order);
+    const { results } = await stmt.all();
+    const items = !results.length && mode === "legacy"
+      ? await this._meta("catalog") : results.map(r => JSON.parse(r.meta_json));
+    this._catalogCache = items.map(m => withUnitCaveats({ ...m, pointInTimeReady: false }));
     return this._catalogCache;
   }
 
   async _loadSeriesMap(codes) {
+    const { mode, snapshotId } = await this._resolveSnapshot();
     if (!codes.length) return new Map();
     const unique = [...new Set(codes)];
     const chunksByCode = new Map(unique.map((c) => [c, []]));
@@ -268,8 +394,12 @@ export class D1Repository {
     for (let i = 0; i < unique.length; i += 60) {
       const slice = unique.slice(i, i + 60);
       const placeholders = slice.map(() => "?").join(",");
-      const sql = `SELECT code, chunk_idx, points_json FROM private_series_chunks WHERE code IN (${placeholders}) ORDER BY code, chunk_idx`;
-      const res = await this.db.prepare(sql).bind(...slice).all();
+      const tail = `code IN (${placeholders}) ORDER BY code, chunk_idx`;
+      const stmt = mode === "v2"
+        ? this.db.prepare("SELECT code,chunk_idx,points_json FROM private_series_chunks_v2 WHERE snapshot_id = ? AND " + tail)
+          .bind(snapshotId, ...slice)
+        : this.db.prepare("SELECT code,chunk_idx,points_json FROM private_series_chunks WHERE " + tail).bind(...slice);
+      const res = await stmt.all();
       for (const row of res.results || []) {
         chunksByCode.get(row.code)?.push(row.points_json);
       }
@@ -283,20 +413,14 @@ export class D1Repository {
   }
 
   async getOverview(month = null) {
-    const monthsRow = await this.db
-      .prepare("SELECT value FROM private_meta WHERE key = 'overview_months'")
-      .first();
-    if (!monthsRow) throw new RepoError(503);
-    const availableMonths = JSON.parse(monthsRow.value);
+    const { mode, snapshotId } = await this._resolveSnapshot();
+    const availableMonths = await this._meta("overview_months");
+    const latestItems = (await this._meta("overview_latest")).map(item => ({ ...item, pointInTimeReady: false }));
 
     if (month === null || month === undefined) {
-      const latestRow = await this.db
-        .prepare("SELECT value FROM private_meta WHERE key = 'overview_latest'")
-        .first();
-      if (!latestRow) throw new RepoError(503);
       return {
         month: null,
-        items: JSON.parse(latestRow.value),
+        items: latestItems,
         availableMonths,
       };
     }
@@ -307,22 +431,17 @@ export class D1Repository {
     // Validate calendar month
     bounds(month);
     if (month === "0001-01") throw new RepoError(400);
-    const row = await this.db
-      .prepare("SELECT items_json FROM private_overview_month WHERE month = ?")
-      .bind(month)
-      .first();
-    const latestRow = await this.db
-      .prepare("SELECT value FROM private_meta WHERE key = 'overview_latest'")
-      .first();
-    if (!latestRow) throw new RepoError(503);
-    const latestItems = JSON.parse(latestRow.value);
+    const row = mode === "v2"
+      ? await this.db.prepare("SELECT items_json FROM private_overview_month_v2 WHERE snapshot_id = ? AND month = ?")
+        .bind(snapshotId, month).first()
+      : await this.db.prepare("SELECT items_json FROM private_overview_month WHERE month = ?").bind(month).first();
     const y = Number(month.slice(0, 4));
     const m = Number(month.slice(5, 7));
     const prev = m === 1 ? `${pad4(y - 1)}-12` : `${pad4(y)}-${pad2(m - 1)}`;
     if (row) {
       const parsed = JSON.parse(row.items_json);
       if (Array.isArray(parsed)) {
-        return { month, items: parsed, availableMonths };
+        return { month, items: parsed.map(item => ({ ...item, pointInTimeReady: false })), availableMonths };
       }
       // Compact map format: { [code]: [value, previousCalendarMonth] }
       const hydrated = latestItems.map((item) => {
@@ -419,11 +538,14 @@ export class D1Repository {
     return metas;
   }
 
-  async getSeriesDetail({ code, start = null, end = null, limit = null }) {
+  async getSeriesDetail({ code, start = null, end = null, limit = null, cutoffMode = STRICT }) {
+    const cutoffMeta = cutoffMetaFor(cutoffMode);
     const [meta] = await this._select([code]);
     const seriesMap = await this._loadSeriesMap([code]);
-    const points = filterPoints(seriesMap.get(code) || [], meta, { start, end, limit });
+    const points = filterPoints(seriesMap.get(code) || [], meta, { start, end, limit, cutoff: cutoffMeta });
     return {
+      cutoffMode, cutoffMeta, snapshot: await this._provenance(),
+      warnings: cutoffWarnings(cutoffMeta, start, end),
       meta,
       observations: points,
       gaps: computeGaps(points, meta.frequency),
@@ -442,7 +564,9 @@ export class D1Repository {
     basePeriod = null,
     eomMode = "independent_eom",
     excludeIncompleteMonth = false,
+    cutoffMode = STRICT,
   }) {
+    const cutoffMeta = cutoffMetaFor(cutoffMode);
     if (!["exact", "monthly_eom", "raw_overlay"].includes(align) || typeof normalize !== "boolean") {
       throw new RepoError(400);
     }
@@ -460,11 +584,9 @@ export class D1Repository {
 
     const rawByCode = new Map();
     for (const meta of metas) {
-      const points = filterPoints(seriesMap.get(meta.code) || [], meta, { start, end, monthly: false });
-      // A month/quarter can overlap the range while its observation is still in the future.
-      rawByCode.set(meta.code, align === "monthly_eom" && end?.length === 10
-        ? points.filter(pt => !pt.obsDate || pt.obsDate <= end) : points);
+      rawByCode.set(meta.code, filterPoints(seriesMap.get(meta.code) || [], meta, { start, end, cutoff: cutoffMeta }));
     }
+    warnings.push(...cutoffWarnings(cutoffMeta, start, end));
 
     const alignedByCode = new Map();
     if (align === "monthly_eom") {
@@ -478,8 +600,8 @@ export class D1Repository {
         for (const code of datedCodes) {
           const mMap = new Map();
           for (const pt of rawByCode.get(code)) {
-            if (pt.value === null) continue;
-            const obsDay = pt.obsDate || pt.period;
+            if (pt.value === null || pt.obsDate === null) continue;
+            const obsDay = pt.obsDate;
             const month = obsDay.slice(0, 7);
             if (month >= firstM && month <= lastM) {
               if (!mMap.has(month)) mMap.set(month, new Map());
@@ -565,7 +687,6 @@ export class D1Repository {
     const columnMeta = {};
     const series = [];
     const axes = new Map();
-    const obsDateAxes = new Map();
 
     for (const meta of metas) {
       const points = alignedByCode.get(meta.code).map((pt) => ({ ...pt }));
@@ -638,14 +759,7 @@ export class D1Repository {
       };
       series.push({ meta, observations: points });
       if (align !== "raw_overlay") {
-        const axis = new Map();
-        const oAxis = new Map();
-        for (const pt of points) {
-          axis.set(pt.period, pt.value);
-          oAxis.set(pt.period, pt.obsDate || (["D", "W"].includes(meta.frequency) ? pt.period : null));
-        }
-        axes.set(meta.code, axis);
-        obsDateAxes.set(meta.code, oAxis);
+        axes.set(meta.code, new Map(points.map(pt => [pt.period, pt])));
       }
     }
 
@@ -666,10 +780,13 @@ export class D1Repository {
       for (const period of periods) {
         const values = {};
         const obsDates = {};
+        const publishDates = {};
         const distinctDates = new Set();
         for (const [k, axis] of axes.entries()) {
-          values[k] = axis.has(period) ? axis.get(period) : null;
-          const d = obsDateAxes.get(k)?.get(period) ?? null;
+          const pt = axis.get(period);
+          values[k] = pt?.value ?? null;
+          publishDates[k] = pt?.publishDate ?? null;
+          const d = pt?.obsDate ?? null;
           obsDates[k] = d;
           if (d) distinctDates.add(d);
         }
@@ -678,7 +795,7 @@ export class D1Repository {
         const partial = align === "monthly_eom" && isPartialMonth(period, start, end);
         if (partial) hasPartialMonth = true;
         const asOf = distinctDates.size > 0 ? [...distinctDates].sort().at(-1) : null;
-        rows.push({ period, values, obsDates, asOf, partial, dateMismatch });
+        rows.push({ period, values, obsDates, publishDates, asOf, partial, dateMismatch });
       }
       const hasFullOverlap = rows.some((r) => Object.values(r.values).every((v) => v !== null));
       if (!hasFullOverlap) {
@@ -699,6 +816,7 @@ export class D1Repository {
     }
 
     return {
+      cutoffMode, cutoffMeta, snapshot: await this._provenance(),
       align,
       normalized: effTransform === "index100",
       transform: effTransform,
@@ -724,52 +842,32 @@ export class D1Repository {
     return buildBundle(topicId, items, readPoints);
   }
 
-  async exportSeriesCsv({
-    codes,
-    start = null,
-    end = null,
-    align = "exact",
-    eomMode = "independent_eom",
-    excludeIncompleteMonth = false,
-  }) {
-    const result = await this.compareSeries({
-      codes,
-      start,
-      end,
-      align,
-      normalize: false,
-      eomMode,
-      excludeIncompleteMonth,
-    });
-    const columns = result.series.map((entry) => ({
-      code: entry.meta.code,
-      frequency: entry.meta.frequency,
-      unit: entry.meta.unit,
-      recordType: entry.meta.recordType,
-    }));
+  async exportSeriesCsv(options) {
+    const result = await this.compareSeries(options);
+    const { codes, start = null, end = null, basePeriod = null } = options;
+    const { align, eomMode, excludeIncompleteMonth, transform, baseMode, cutoffMode, warnings } = result;
+    const { snapshotId, contentDigest, extractedAt } = result.snapshot;
+    const columns = result.series.map(({ meta }) => exportColumn(meta, result.columnMeta[meta.code].displayUnit));
     const info = {
-      sourceKind: "private",
-      point_in_time_ready: 0,
-      align,
-      eomMode,
-      excludeIncompleteMonth,
-      columns,
-      warnings: result.warnings,
+      sourceKind: "private", point_in_time_ready: 0, snapshotId, snapshotDigest: contentDigest, extractedAt,
+      cutoffMode, start, end, align, eomMode, excludeIncompleteMonth, transform, baseMode, basePeriod,
+      columns, warnings,
     };
+    if (transform !== "raw") info.columnMeta = result.columnMeta;
     const lines = [`# macro-finance-private-v3 ${JSON.stringify(info)}`];
     if (align === "raw_overlay") {
-      lines.push("code,period,obsDate,value");
+      lines.push("code,period,obsDate,publishDate,value");
       for (const entry of result.series) {
         for (const pt of entry.observations) {
-          lines.push(
-            [entry.meta.code, pt.period, pt.obsDate, pt.value].map(csvCell).join(","),
-          );
+          lines.push([entry.meta.code, pt.period, pt.obsDate, pt.publishDate, pt.value].map(csvCell).join(","));
         }
       }
     } else {
-      lines.push(["period", ...codes].map(csvCell).join(","));
+      lines.push(["period", "as_of", "partial", "date_mismatch",
+        ...codes.flatMap(c => [c, `${c}__obs_date`, `${c}__publish_date`])].map(csvCell).join(","));
       for (const row of result.rows) {
-        lines.push([row.period, ...codes.map((c) => row.values[c])].map(csvCell).join(","));
+        lines.push([row.period, row.asOf, row.partial, row.dateMismatch,
+          ...codes.flatMap(c => [row.values[c], row.obsDates[c], row.publishDates[c]])].map(csvCell).join(","));
       }
     }
     return lines.join("\r\n") + "\r\n";

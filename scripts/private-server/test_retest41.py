@@ -102,6 +102,7 @@ class Retest41(unittest.TestCase):
         self.assertEqual(independent["obsDates"], {"cn": "2025-01-30", "us": "2025-01-31",
                                                    "spread": "2025-01-30"})
         self.assertIs(independent["dateMismatch"], True)
+        self.assertEqual(independent["publishDates"], dict.fromkeys(codes))
         common, = self.repo.compare_series(codes, align="monthly_eom", eomMode="last_common_date")["rows"]
         self.assertEqual(common["obsDates"], dict.fromkeys(codes, "2025-01-30"))
         self.assertIs(common["dateMismatch"], False)
@@ -136,6 +137,9 @@ class Retest41(unittest.TestCase):
         full, = self.repo.compare_series(**options, end="2025-03-31")["rows"]
         self.assertEqual(full["values"], {"mid": 9, "quarter": 11})
         self.assertFalse(full["partial"])
+        overlap = self.repo.compare_series(**options, end="2025-03-14", cutoffMode="calendar_period_overlap")
+        self.assertEqual(overlap["rows"][0]["values"], {"mid": 7, "quarter": 11})
+        self.assertIn("日历期间重叠浏览", "".join(overlap["warnings"]))
 
     def test_compare_http_validation(self):
         # Exercise the real loopback handler with no configuration, login or cookies.
@@ -159,7 +163,8 @@ class Retest41(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assert_column(result, "zero", [0, 2, 4])
         for options in (dict(start="2025-12", end="2025-01"), dict(end="2025-02-29"),
-                        dict(normalize=None), dict(excludeIncompleteMonth=None),
+                        dict(normalize=None), dict(excludeIncompleteMonth=None), dict(cutoffMode=None),
+                        dict(cutoffMode="other"), dict(cutoffMode=True),
                         dict(transform="delta", baseMode="custom"),
                         dict(transform="index100", baseMode="custom", basePeriod="2025-02-29")):
             with self.subTest(options=options):

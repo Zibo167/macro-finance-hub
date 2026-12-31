@@ -11,6 +11,7 @@ const count = z.number().int().nonnegative();
 const text = z.string();
 const frequency = z.enum(["D", "W", "M", "Q"]);
 const align = z.enum(["exact", "monthly_eom", "raw_overlay"]);
+const cutoffMode = z.enum(["strict_obs_date", "calendar_period_overlap"]);
 const transformMode = z.enum(["raw", "delta", "index100"]);
 const baseMode = z.enum(["first_valid", "common_first", "custom"]);
 const eomMode = z.enum(["independent_eom", "last_common_date"]);
@@ -59,7 +60,23 @@ const stats = z.object({
   mean: value, stdDev: value, p25: value, median: value, p75: value, latestPercentile: value,
 });
 const series = z.object({ meta, observations: observation.array() });
+const cutoffMeta = z.object({
+  mode: cutoffMode,
+  unknownObsDatePolicy: z.literal("conservative_period_bounds"),
+  excludedByCutoffCount: count,
+  excludedUnknownObsDateCount: count,
+  pointInTimeReady: ready,
+});
+const snapshotProvenance = z.object({
+  snapshotId: text.min(1),
+  contentDigest: text.nullable(),
+  extractedAt: text.min(1),
+});
 const detail = series.extend({
+  cutoffMode: cutoffMode.optional(),
+  cutoffMeta: cutoffMeta.optional(),
+  snapshot: snapshotProvenance.optional(),
+  warnings: text.array().optional(),
   gaps: z.object({ gapSlots: count, missingPeriods: text.array() }), stats,
 });
 const columnTransformMeta = z.object({
@@ -74,6 +91,9 @@ const columnTransformMeta = z.object({
   transform: transformMode,
 });
 const comparison = z.object({
+  cutoffMode: cutoffMode.optional(),
+  cutoffMeta: cutoffMeta.optional(),
+  snapshot: snapshotProvenance.optional(),
   align,
   normalized: z.boolean(),
   transform: transformMode.optional(),
@@ -86,6 +106,7 @@ const comparison = z.object({
     period: text,
     values: z.record(value),
     obsDates: z.record(text.nullable()).optional(),
+    publishDates: z.record(text.nullable()).optional(),
     asOf: text.nullable().optional(),
     partial: z.boolean().optional(),
     dateMismatch: z.boolean().optional(),
@@ -144,7 +165,10 @@ export type PrivateObservation = z.infer<typeof observation>;
 export type PrivateSeriesStats = z.infer<typeof stats>;
 export type PrivateSeriesDetail = z.infer<typeof detail>;
 export type PrivateRange = { start?: string; end?: string };
-export type PrivateSeriesOptions = PrivateRange & { limit?: number };
+export type PrivateCutoffMode = z.infer<typeof cutoffMode>;
+export type PrivateCutoffMeta = z.infer<typeof cutoffMeta>;
+export type PrivateSnapshotProvenance = z.infer<typeof snapshotProvenance>;
+export type PrivateSeriesOptions = PrivateRange & { limit?: number; cutoffMode?: PrivateCutoffMode };
 export type PrivateAlignment = z.infer<typeof align>;
 export type PrivateTransformMode = z.infer<typeof transformMode>;
 export type PrivateBaseMode = z.infer<typeof baseMode>;
@@ -155,13 +179,13 @@ export type PrivateExportRequest = PrivateRange & {
   align?: PrivateAlignment;
   eomMode?: PrivateEomMode;
   excludeIncompleteMonth?: boolean;
-};
-export type PrivateComparisonRequest = PrivateExportRequest & {
+  cutoffMode?: PrivateCutoffMode;
   normalize?: boolean;
   transform?: PrivateTransformMode;
   baseMode?: PrivateBaseMode;
   basePeriod?: string;
 };
+export type PrivateComparisonRequest = PrivateExportRequest;
 export type PrivateComparisonResult = z.infer<typeof comparison>;
 export type PrivateTopicCard = z.infer<typeof card>;
 export type PrivateBusinessCycle = z.infer<typeof cycle>;

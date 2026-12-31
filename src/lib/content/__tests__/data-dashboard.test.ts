@@ -14,7 +14,7 @@ import {
   computeCorrelationMatrix, computeDerivedSpread, filterRowsByDateRange, parseMacroCsv,
   recentStartDate, serializeDatasetToCsv,
 } from "@/lib/quant/csv";
-import { describeUpload, loadMacroDataset, macroDatasets } from "@/lib/quant/datasets";
+import { describeUpload, loadMacroDataset, macroDatasets, spreadDefinition } from "@/lib/quant/datasets";
 
 use(SVGRenderer);
 
@@ -148,7 +148,8 @@ describe("宏观数据资产", () => {
     expect(html).toContain("2025-Q1 至 2025-Q4");
     expect(html).toContain("<strong>4</strong> / 4 期");
     expect(html).toContain("<strong>+164.0</strong> bp");
-    expect(html).toContain("倒挂占比　0.0%");
+    expect(html).toContain("负利差占比（美联储政策利率 &lt; 欧央行存款利率）　0.0%");
+    expect(html).not.toContain("倒挂占比");
     expect(html).not.toContain("2024-Q4");
   });
 });
@@ -212,9 +213,59 @@ describe("看板图表与上传数据", () => {
     }
     const rates = renderUpload("cn_10y,us_10y");
     expect(rates).toContain("<strong>−50.0</strong> bp");
-    expect(rates).toContain("倒挂占比　50.0%");
+    expect(rates).toContain("负利差占比（中国国债 10Y &lt; 美债 10Y）　50.0%");
+    expect(rates).not.toContain("倒挂占比");
+    const curve = renderUpload("us_10y,us_2y");
+    expect(curve).toContain("倒挂占比　50.0%");
+    expect(renderUpload("cn_10y,dr007")).toContain("倒挂占比　50.0%");
+    expect(renderUpload("ust_10y_pct,ust_2y_pct")).toContain("倒挂占比　50.0%");
+    expect(renderUpload("dr007,lpr_1y")).toContain("负值占比　50.0%");
+    expect(renderUpload("us_2y,us_10y")).toContain("负值占比　50.0%");
+    for (const [pair, label] of [["fed_rate,ecb_rate", "欧央行存款利率"], ["fed_rate,boj_rate", "日本政策利率"]]) {
+      const cross = renderUpload(pair);
+      expect(cross).toContain(`负利差占比（美联储政策利率 &lt; ${label}）`);
+      expect(cross).not.toContain("倒挂占比");
+    }
     const unknown = renderUpload("a,b");
     expect(unknown).toContain("<strong>−0.5000</strong> 原值");
     expect(unknown).toContain("两列均为百分数，换算为 bp");
+  });
+
+  it("P1-05：默认阻止异量纲原值相减，显式声明自定义定义后保留风险标记", async () => {
+    const meta = macroDatasets[0];
+    const data = await loadMacroDataset(meta, readAsset);
+    const cn10y = meta.columns.find(c => c.key === "cn_10y")!;
+    const usdcny = meta.columns.find(c => c.key === "usdcny")!;
+    const blocked = spreadDefinition(cn10y, usdcny);
+    expect(blocked.dimensionCompatible).toBe(false);
+    const blockedHtml = renderToStaticMarkup(createElement(Analysis, {
+      meta, rows: data.rows, metadata: { ...data.metadata!, spread: blocked }, dataset: data,
+    }));
+    expect(blockedHtml).toContain("已阻止（异量纲）");
+    expect(blockedHtml).toContain("异量纲原值相减已默认阻止");
+    expect(blockedHtml).not.toContain("−3.8956");
+
+    const custom = spreadDefinition(cn10y, usdcny, false, {
+      unit: "自定义组合", formula: "cn_10y - usdcny", transformation: "仅作显式定义对照", riskNote: "异量纲组合风险",
+    });
+    expect(custom.dimensionCompatible).toBe(false);
+    expect(custom.customDefinition?.riskNote).toBe("异量纲组合风险");
+    const customHtml = renderToStaticMarkup(createElement(Analysis, {
+      meta, rows: data.rows, metadata: { ...data.metadata!, spread: custom }, dataset: data,
+    }));
+    expect(customHtml).toContain("异量纲自定义组合（保留风险标记）");
+    expect(customHtml).toContain("异量纲组合风险");
+  });
+
+  it("P2-1：非连续 3 行仅 2 对有效观测时不误报极小样本（n=3）", () => {
+    const data = parseMacroCsv("date,cn_m1_yoy,cn_m2_yoy\n2024-12,1.2,7.3\n2025-01,0.4,7.0\n2025-12,NA,NA");
+    const meta = describeUpload("m1_pilot.csv", data);
+    const html = renderToStaticMarkup(createElement(Analysis, {
+      meta, rows: data.rows, dataset: data, breakBeforeDates: new Set(["2025-12"]),
+    }));
+    expect(html).toContain("共 3 行观测");
+    expect(html).toContain("n = 2");
+    expect(html).toContain("总行数不等于有效配对数");
+    expect(html).not.toContain("极小样本（n = 3）");
   });
 });

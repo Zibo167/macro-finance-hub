@@ -28,7 +28,7 @@ export async function restoreDashboardTransfer(
     const { left, right, multiplier, columnId } = info.spread;
     const a = builtin.columns.find(c => c.key === left), b = builtin.columns.find(c => c.key === right);
     if (original && a && b && a !== b) {
-      const spread = spreadDefinition(a, b, multiplier === 100);
+      const spread = spreadDefinition(a, b, multiplier === 100, info.spread.customDefinition);
       const data = prepareWorkbenchDataset(original, {
         start: parsed.rows[0].date, end: parsed.rows.at(-1)?.date, includeSpread: Boolean(columnId), spread,
       });

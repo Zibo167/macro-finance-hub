@@ -2,8 +2,10 @@
 import { randomUUID } from "node:crypto";
 import { act, createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
+import type {} from "vitest/jsdom";
 import { PrivateWorkspace } from "@/components/private/PrivateWorkspace";
-import { button, change, click, mount } from "@/lib/content/__tests__/dom";
+import { button, change, click, download, mount } from "@/lib/content/__tests__/dom";
+import { toPrivateWorkbenchSource } from "../workbenchAdapter";
 import type { WorkerRequest } from "@/lib/pyodide/types";
 import { privateTopics, type PrivateTopicId } from "../topics";
 import type {
@@ -139,6 +141,8 @@ async function workspace() {
         return Response.json(bundle(searchParams.get("topic") as PrivateTopicId));
       case "/api/private/series":
         return Response.json(detail([...watch, quarter].find(item => item.code === searchParams.get("code"))!));
+      case "/api/private/export":
+        return new Response("period,value", { headers: { "Content-Type": "text/csv" } });
       case "/api/private/compare": {
         const request: PrivateComparisonRequest = JSON.parse(String(init.body));
         comparisons.push(request);
@@ -260,6 +264,71 @@ describe("私人工作台 · 只读样本与专题", () => {
     expect(panel.querySelector("[role=alert]")).toBeTruthy();
     expect(panel.querySelector("table, [role=img]")).toBeNull();
     expect(panel.textContent).not.toMatch(/导出私人 CSV|送入计量分析/);
+  });
+
+  it("明细日历重叠口径和月中截止日贯穿导出、单列重载与多列重载", async () => {
+    const { ui, press, select, http, comparisons } = await workspace();
+    const range = { cutoffMode: "calendar_period_overlap", end: "2025-03-14" };
+    const requests = () => http.mock.calls.filter(([url]) => url.startsWith("/api/private/series?"))
+      .map(([url]) => Object.fromEntries(new URL(url, location.origin).searchParams));
+    await press(monthly.name);
+    expect(requests()).toEqual([{ code: "m" }]);
+    await select("明细样本截止口径", range.cutoffMode);
+    await typeInto(ui.querySelector<HTMLInputElement>('[aria-label="结束观察期"]')!, range.end);
+    await press("筛选区间");
+    expect(requests().at(-1)).toEqual({ code: "m", ...range });
+    await download(ui, "导出私人 CSV");
+    expect(JSON.parse(String(http.mock.calls.at(-1)![1].body))).toEqual({ codes: ["m"], align: "exact", ...range });
+    await press("送入计量分析");
+    expect(ui.querySelector<HTMLSelectElement>('[aria-label="入模样本截止口径"]')?.value).toBe(range.cutoffMode);
+    const count = requests().length;
+    await press("载入所选指标建模");
+    expect(requests().slice(count)).toEqual([{ code: "m", ...range }]);
+    await select("添加私人建模指标", "q");
+    await select("入模对齐方式", "monthly_eom");
+    await press("载入所选指标建模");
+    expect(comparisons.at(-1)).toMatchObject({ codes: ["m", "q"], ...range });
+    expect(ui.querySelector(".private-source-strip")?.textContent).toContain("日历期间重叠");
+  });
+
+  it("对比切回严格口径会重新取数，原值与变换导出分开传参", async () => {
+    const { ui, press, select, http, comparisons } = await workspace();
+    await press("利率与信用利差");
+    await press("合成月季比较");
+    await select("对比样本截止口径", "calendar_period_overlap");
+    await press("基期 = 100");
+    await download(ui, "导出原值对比 CSV");
+    await download(ui, "导出当前变换 CSV");
+    const raw = {
+      codes: ["m", "q"], align: "monthly_eom", cutoffMode: "calendar_period_overlap",
+      eomMode: "independent_eom", excludeIncompleteMonth: false,
+    };
+    expect(http.mock.calls.filter(([url]) => url === "/api/private/export")
+      .map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+      raw, { ...raw, normalize: true, transform: "index100", baseMode: "first_valid" },
+    ]);
+    const late = Promise.withResolvers<Response>();
+    http.mockReturnValueOnce(late.promise);
+    await select("对比样本截止口径", "strict_obs_date");
+    expect(rows(ui, "多指标对齐明细表")).toHaveLength(0);
+    const [url, init] = http.mock.calls.at(-1)!;
+    expect(url).toBe("/api/private/compare");
+    const strict = JSON.parse(String(init.body));
+    expect(strict.cutoffMode ?? "strict_obs_date").toBe("strict_obs_date");
+    expect(comparisons.map(c => c.cutoffMode ?? "strict_obs_date")).toEqual([
+      "strict_obs_date", "calendar_period_overlap", "calendar_period_overlap",
+    ]);
+    await act(async () => late.resolve(Response.json({ ...comparison(strict), cutoffMode: "strict_obs_date" })));
+    expect(rows(ui, "多指标对齐明细表")).toHaveLength(3);
+    expect(ui.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("旧响应不伪造快照提取时间，口径冲突禁止入模", () => {
+    const legacy = toPrivateWorkbenchSource(detail(monthly));
+    expect(legacy.data.metadata?.retrievedAt).toBeNull();
+    expect(legacy.data.metadata?.parameters).not.toHaveProperty("extractedAt");
+    expect(() => toPrivateWorkbenchSource({ ...detail(monthly), cutoffMode: "strict_obs_date" },
+      undefined, { cutoffMode: "calendar_period_overlap" })).toThrow("截止口径");
   });
 
   it.each(["导出私人 CSV", "导出对比 CSV"])("%s 请求未返回时离开专题，迟到的数据不能触发下载", async action => {
@@ -388,10 +457,18 @@ describe("私人工作台 · 只读样本与专题", () => {
     });
   });
 
-  it("真实 ModelPanel 仅将私人列交给独立线程，不碰公开传数；运行中退出终止 Worker", async () => {
+  it.each([true, false])("真实 ModelPanel 仅将私人列交给独立线程，不碰公开传数；运行中退出终止 Worker（BroadcastChannel=%s）", async channel => {
+    vi.stubGlobal("BroadcastChannel", channel ? class { postMessage() {} close() {} } : undefined);
+    // Node may expose its own Storage constructor instead of the jsdom one.
+    vi.stubGlobal("sessionStorage", jsdom.window.sessionStorage);
+    vi.stubGlobal("localStorage", jsdom.window.localStorage);
+    const storage: Storage = jsdom.window.Storage.prototype;
+    const pending = "macro-private-logout-pending";
+    const signal = "macro-private-visibility-signal";
     sessionStorage.setItem("macro.workbench.csv", "public");
-    const read = vi.spyOn(Storage.prototype, "getItem");
-    const write = vi.spyOn(Storage.prototype, "setItem");
+    const read = vi.spyOn(storage, "getItem");
+    const write = vi.spyOn(storage, "setItem");
+    const remove = vi.spyOn(storage, "removeItem");
     const sent: WorkerRequest[] = [];
     const terminate = vi.fn();
     vi.stubGlobal("Worker", class {
@@ -416,8 +493,40 @@ describe("私人工作台 · 只读样本与专题", () => {
     expect(terminate).toHaveBeenCalledOnce();
     expect(ui.querySelector(".private-model-stage")).toBeNull();
     expect(unexpected).toEqual([]);
-    expect(read).not.toHaveBeenCalled();
-    expect(write).not.toHaveBeenCalled();
+    // Match whole argument tuples, including storage area. No data or token can be appended.
+    expect(read).toHaveBeenCalledWith(pending);
+    expect(write).toHaveBeenCalledWith(pending, "1");
+    expect(remove).toHaveBeenCalledWith(pending);
+    read.mock.calls.forEach((args, i) => {
+      expect(read.mock.contexts[i]).toBe(sessionStorage);
+      expect(args).toStrictEqual([pending]);
+    });
+    write.mock.calls.forEach((args, i) => {
+      if (write.mock.contexts[i] === sessionStorage) {
+        expect(args).toStrictEqual([pending, "1"]);
+      } else {
+        expect(channel).toBe(false);
+        expect(write.mock.contexts[i]).toBe(localStorage);
+        expect([[signal, "lock"], [signal, "logout_pending"], [signal, "logout_done"]]).toContainEqual(args);
+      }
+    });
+    remove.mock.calls.forEach((args, i) => {
+      if (remove.mock.contexts[i] === sessionStorage) {
+        expect(args).toStrictEqual([pending]);
+      } else {
+        expect(channel).toBe(false);
+        expect(remove.mock.contexts[i]).toBe(localStorage);
+        expect(args).toStrictEqual([signal]);
+      }
+    });
+    if (!channel) {
+      expect(write).toHaveBeenCalledWith(signal, "logout_pending");
+      expect(write).toHaveBeenCalledWith(signal, "logout_done");
+      expect(remove).toHaveBeenCalledWith(signal);
+    }
+    read.mockRestore();
     expect(sessionStorage.getItem("macro.workbench.csv")).toBe("public");
+    expect(sessionStorage.getItem(pending)).toBeNull();
+    expect(localStorage.getItem(signal)).toBeNull();
   });
 });

@@ -6,13 +6,14 @@ import type { computeSeriesStats, MacroRow, PairCorrelationInfo } from "@/lib/qu
 import type { MacroColumn } from "@/lib/quant/datasets";
 import { numberText } from "./format";
 
-export function Correlation({ columns, matrix, primary, details, contiguous = true, gapMonths = 0 }: {
+export function Correlation({ columns, matrix, primary, details, contiguous = true, gapMonths = 0, rowCount }: {
   columns: MacroColumn[];
   matrix: (number | null)[][];
   primary: MacroColumn;
   details?: PairCorrelationInfo[][];
   contiguous?: boolean;
   gapMonths?: number;
+  rowCount?: number;
 }) {
   const option = useMemo(() => correlationOptions(columns, matrix, details), [columns, matrix, details]);
   const primaryIdx = columns.indexOf(primary);
@@ -24,6 +25,31 @@ export function Correlation({ columns, matrix, primary, details, contiguous = tr
     .sort((a, b) => (b.r === null ? -1 : Math.abs(b.r)) - (a.r === null ? -1 : Math.abs(a.r)));
   const excludedPeers = allPeers.filter(item => item.info && !item.info.show);
   const hasDescriptive = allPeers.some(item => item.info?.status === "descriptive");
+  const allPairInfos = useMemo(() => {
+    if (!details) return [];
+    const list: PairCorrelationInfo[] = [];
+    for (let i = 0; i < details.length; i++) {
+      for (let j = 0; j < i; j++) {
+        list.push(details[i][j]);
+      }
+    }
+    return list;
+  }, [details]);
+  const insufficientPairs = allPairInfos.filter(info => info.status === "insufficient");
+  const descriptivePairs = allPairInfos.filter(info => info.status === "descriptive");
+  const descriptiveNs = [...new Set(descriptivePairs.map(info => info.n))].sort((a, b) => a - b);
+  const insufficientNs = [...new Set(insufficientPairs.map(info => info.n))].sort((a, b) => a - b);
+  const minSampleText = descriptiveNs.length === 1
+    ? `n = ${descriptiveNs[0]}`
+    : descriptiveNs.length > 1
+      ? `n = ${descriptiveNs[0]}–${descriptiveNs[descriptiveNs.length - 1]}`
+      : "";
+  const insufficientText = insufficientNs.length === 1
+    ? `n = ${insufficientNs[0]}`
+    : insufficientNs.length > 1
+      ? `n = ${insufficientNs[0]}–${insufficientNs[insufficientNs.length - 1]}`
+      : "";
+  const hasSmallDescriptive = descriptivePairs.some(info => info.n <= 3);
   return (
     <section className="data-panel">
       <div className="data-heading">
@@ -71,8 +97,14 @@ export function Correlation({ columns, matrix, primary, details, contiguous = tr
       </div>
       <p className="lab-note">
         皮尔逊相关系数按同日期共同有限观测逐对计数（零值有效，空值不转零）。有效配对不足 3 对显示“样本不足”，任一列无波动显示“无波动”，均不纳入排名。
-        {(hasDescriptive || !contiguous) && (
-          <> 当前存在极小样本（n = 3）或时间断点{gapMonths > 0 ? `（缺 ${gapMonths} 个月）` : ""}，相关系数仅作描述，不可作趋势或因果推断。</>
+        {(insufficientPairs.length > 0 || hasDescriptive || !contiguous) && (
+          <>
+            {rowCount !== undefined ? ` 当前共 ${rowCount} 行观测` : " 当前样本"}
+            {insufficientPairs.length > 0 && `，有效成对样本不足 3 对（${insufficientText}），已禁止输出相关系数（总行数不等于有效配对数）`}
+            {hasDescriptive && `，${hasSmallDescriptive ? `存在极小样本（有效配对 ${minSampleText}）` : `有效配对 ${minSampleText}`}，相关系数仅作描述`}
+            {!contiguous && `，存在时间断点${gapMonths > 0 ? `（缺 ${gapMonths} 个月）` : ""}，不可作趋势或因果推断`}
+            。
+          </>
         )}
       </p>
     </section>

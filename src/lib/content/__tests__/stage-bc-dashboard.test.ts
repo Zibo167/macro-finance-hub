@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { act, createElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DataDashboard } from "@/components/data/DataDashboard";
+import { Workbench } from "@/components/workbench/Workbench";
 import { verifyOfficialUpload } from "@/lib/official/datasets";
 import type { OfficialReader } from "@/lib/official/snapshot";
 import { restoreDashboardTransfer } from "@/lib/official/transfer";
@@ -13,7 +14,7 @@ import { parseMacroCsv } from "@/lib/quant/csv";
 import { loadMacroDataset, macroDatasets } from "@/lib/quant/datasets";
 import { readMetadata } from "@/lib/quant/metadata";
 import { buildSearchCatalog } from "@/lib/search/catalog";
-import { button, click, download, mount } from "./dom";
+import { button, change, click, download, mount } from "./dom";
 
 // Only replace the canvas renderer. Exercise the real data, chart options and snapshot verification.
 vi.mock(import("@/components/charts/EChartsClient"), async original => ({
@@ -105,6 +106,55 @@ function verifyScript(page: HTMLElement, csv: string, column: string) {
 }
 
 describe("D1 / D2 · 直达当前指标、导出、图表与工作台传数", () => {
+  it("异量纲深链禁用差值，显式定义后须手选入模并显示风险，重导后可撤销", async () => {
+    const url = "/data/?source=simulation&dataset=us_cn_rates_fx_monthly&spread=cn_10y%2Cusdcny";
+    const page = await dashboard(url);
+    const blocked = () => {
+      expect(card(page)).toContain("已阻止");
+      expect(page.querySelector(".spread-plot, #spread code")).toBeNull();
+      expect(checkbox(page).disabled).toBe(true);
+      expect(checkbox(page).checked).toBe(false);
+    };
+    blocked();
+    const raw = await exportCsv(page);
+    expect(parseMacroCsv(raw).metadata?.spread?.sample).toBeNull();
+    expect((await send(page, raw)).columns).toEqual(datasets[0].columns);
+    const type = async (label: string, value: string) => {
+      const input = page.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await type("自定义输出单位", "组合点数");
+    await type("自定义经济公式", "cn_10y / usdcny");
+    await type("自定义变换说明", "仅作数值差对照");
+    await type("自定义风险标记", "量纲不同，仅供探索");
+    await click(button(page, "确认启用显式自定义组合"));
+    blocked();
+    expect(page.textContent).toContain("当前仅计算 cn_10y - usdcny");
+    await type("自定义经济公式", "cn_10y - usdcny");
+    await click(button(page, "确认启用显式自定义组合"));
+    expect(checkbox(page).disabled).toBe(false);
+    await click(checkbox(page));
+    const csv = await exportCsv(page);
+    const custom = await send(page, csv);
+    const column = "derived_cn_10y_minus_usdcny";
+    expect(custom.columns).toContain(column);
+    history.replaceState(null, "", "/workbench/?from=data");
+    const lab = await mount(createElement(Workbench, { datasets }));
+    const target = lab.querySelector<HTMLSelectElement>(".wb-field select")!;
+    expect(target.value).toBe("us_10y");
+    expect(lab.textContent).not.toContain("自定义异量纲派生变量风险标记");
+    await change(target, column);
+    expect(lab.querySelector(".wb-callout-warn[role=note]")?.textContent)
+      .toMatch(/自定义异量纲派生变量风险标记.*cn_10y - usdcny.*量纲不同，仅供探索/);
+    await upload(page, "custom.csv", csv);
+    await click(button(page, "撤销自定义定义"));
+    blocked();
+    expect(parseMacroCsv(await exportCsv(page)).columns).toEqual(datasets[0].columns);
+  });
+
   it("逐条打开数据集和派生指标链接，当前选项和实际导出与链接一致", async () => {
     const links = buildSearchCatalog([]).filter(item => item.type === "dataset" || item.type === "indicator");
     expect(links).toHaveLength(12);
@@ -196,6 +246,7 @@ describe("D1 / D2 · 直达当前指标、导出、图表与工作台传数", ()
     await click(button(page, "历史观测（官方试点）"));
     await waitFor(page, ".official-coverage-grid");
     const coverage = page.querySelector(".official-coverage-grid")!.textContent;
+    expect(page.textContent).toMatch(/实收截至 2025-12-31，共 36 个月.*静态人工核验快照.*计划/);
     expect(coverage).toMatch(/749 对 \/ 36 个月.*2023: 250.*2024: 250.*2025: 249/);
     expect(coverage).toContain("22 个有效日 · 末日 2025-12-31");
     expect(coverage).toContain("末日 2Y 3.47% / 10Y 4.18%");
@@ -282,6 +333,11 @@ describe("CN1–CN3 · 北京时间日终视图", () => {
     expect(values()).toEqual(expected);
     const cards = page.querySelectorAll(".cn-vintage-card");
     expect(page.querySelector(".cn-vintage-summary")?.textContent).toMatch(/7 条版本事实.*3 个非连续观察月/);
+      if (date === "2025-02-14") {
+        expect(page.textContent).toMatch(/共 3 行观测.*有效成对样本不足 3 对（n = 2）.*时间断点（缺 10 个月）/);
+        expect(page.textContent).not.toContain("极小样本（n = 3）");
+        expect(page.querySelector(".cn-vintage-summary")?.textContent).toContain("静态试点");
+      }
     expect(page.querySelector(".cn-break-notice")?.textContent).toContain("缺失 10 个观察月");
     if (expected[1] !== null) {
       expect(cards[1].textContent).toMatch(/较可比上月变化（同口径）−0\.5 个百分点绝对差距扩大 0\.5 个百分点/);

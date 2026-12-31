@@ -9,8 +9,10 @@ import {
   filterRowsByDateRange, prepareWorkbenchDataset, recentStartDate, selectDataset, serializeDatasetToCsv,
   type MacroDataset,
 } from "@/lib/quant/csv";
-import { describeUpload, macroDatasets, spreadDefinition, type DatasetMeta } from "@/lib/quant/datasets";
-import type { Aggregation, SpreadDefinition } from "@/lib/quant/metadata";
+import {
+  describeUpload, macroDatasets, spreadDefinition, type DatasetMeta,
+} from "@/lib/quant/datasets";
+import { isBlockedSpread, type Aggregation, type SpreadDefinition } from "@/lib/quant/metadata";
 import { missingMonthsBetween } from "@/lib/quant/timeIndex";
 import {
   monetaryDataset, officialMeta, treasuryDataset, verifyOfficialUpload,
@@ -525,7 +527,16 @@ export function DataDashboard({
   }
 
   function handleSpreadChange(nextSpread: SpreadDefinition) {
+    const prior = upload?.data.metadata?.spread;
+    // A reimported custom column must never outlive its formula and risk note.
+    if (upload && prior?.columnId && prior.customDefinition && !nextSpread.customDefinition) {
+      const data = prepareWorkbenchDataset(upload.data, { includeSpread: false, spread: nextSpread });
+      setUpload({ data, meta: describeUpload(upload.meta.name, data), version: ++request.current });
+    }
     setSpread(nextSpread);
+    if (isBlockedSpread(nextSpread, activeSource?.data.metadata?.units)) {
+      setIncludeSpread(false);
+    }
     if (!upload) {
       setRequestedUnit(unitFromSpread(nextSpread));
       setRequestedSpread([nextSpread.left, nextSpread.right]);
@@ -573,10 +584,14 @@ export function DataDashboard({
     }
   }
 
+  const activeSpread = spread ?? visible?.metadata?.spread;
+  const spreadIncompatible = Boolean(activeSpread && isBlockedSpread(activeSpread, visible?.metadata?.units));
+  const effectiveIncludeSpread = includeSpread && !spreadIncompatible;
+
   function exportCurrentCsv() {
     if (!activeSource || !visible) return;
     try {
-      const out = includeSpread
+      const out = effectiveIncludeSpread
         ? prepareWorkbenchDataset(visible, { includeSpread: true, spread })
         : visible;
       downloadCsv(`${activeSource.meta.name}_${start}_${end}.csv`, out);
@@ -589,7 +604,8 @@ export function DataDashboard({
     if (!activeSource || !visible) return;
     try {
       const payload = createDashboardTransfer(activeSource.meta, visible, {
-        includeSpread: includeSpread || Boolean(visible.metadata?.spread?.columnId), spread,
+        includeSpread: effectiveIncludeSpread || Boolean(!spreadIncompatible && visible.metadata?.spread?.columnId),
+        spread,
       });
       sessionStorage.setItem("macro.workbench.csv", payload);
       window.location.assign("/workbench/?from=data");
@@ -826,8 +842,10 @@ export function DataDashboard({
           <p className="official-caveat">
             <Info size={14} strokeWidth={1.65} />
             <span>
-              <strong>恒定期限名义平价收益率（Par Yield）说明：</strong>
-              不可与利率文章表 1 的零息即期利差（+54.03 bp）直接相减评估拟合误差；
+              <strong>实际快照覆盖与更新说明：</strong>
+              当前公开试点实收截至 <strong>{officialSnapshot.quality.us.asOf}</strong>，共{" "}
+              <strong>{officialSnapshot.quality.us.monthCount} 个月</strong>（属静态人工核验快照，非自动实时拉取；与计划中的长期连续研究覆盖和常规更新周期相互区分）。
+              恒定期限名义平价收益率（Par Yield）不可与利率文章表 1 的零息即期利差（+54.03 bp）直接相减评估拟合误差；
               <code>point_in_time = unverified</code>（feed updated 非公告时间），不用于严格实时回测；未独立核对完整交易日历。
             </span>
           </p>
@@ -882,8 +900,9 @@ export function DataDashboard({
               <div>
                 <strong>请先确认上方 M1 统计口径与北京时间日终截止日期</strong>
                 <p>
-                  本试点共收录 {officialSnapshot.facts.length} 条分版本事实，仅对应 {officialSnapshot.quality.cn.observationMonths.length} 个非连续观察月
-                  （{officialSnapshot.quality.cn.observationMonths.join("、")}），不会在未指定时点时默认暴露未来修订。
+                  本试点实收 {officialSnapshot.facts.length} 条分版本事实，仅覆盖{" "}
+                  <strong>{officialSnapshot.quality.cn.observationMonths.length} 个非连续观察月</strong>
+                  （{officialSnapshot.quality.cn.observationMonths.join("、")}），属于静态口径对照试点（不等同于完整连续月度研究覆盖或自动更新序列），不会在未指定时点时默认暴露未来修订。
                 </p>
               </div>
             </aside>
@@ -893,7 +912,7 @@ export function DataDashboard({
                 <span>
                   共 <strong>{officialSnapshot.facts.length} 条版本事实</strong>，对应{" "}
                   <strong>{cnView.rows.length} 个非连续观察月</strong>（{cnView.rows.map(r => r.period).join("、")}），
-                  不可当作 {officialSnapshot.facts.length} 个连续月度样本
+                  不可当作 {officialSnapshot.facts.length} 个连续月度样本。当前为静态试点，计划中的长期覆盖与定期更新尚未实现。
                 </span>
                 <span className="cn-block-pill">{cnView.modelBlock}</span>
               </div>
@@ -1030,20 +1049,26 @@ export function DataDashboard({
             </div>
             <div className="data-transfer ml-auto">
               {hasSpreadOption && (
-                <label className="data-transfer-check" title="勾选后在导出 CSV 与送入工作台时附带当前差值派生列">
+                <label
+                  className="data-transfer-check"
+                  title={spreadIncompatible
+                    ? "当前两列量纲不同，默认禁止将异量纲原值差值送入建模工作台"
+                    : "勾选后在导出 CSV 与送入工作台时附带当前差值派生列"}
+                >
                   <input
                     type="checkbox"
-                    checked={includeSpread}
+                    checked={effectiveIncludeSpread}
+                    disabled={spreadIncompatible}
                     onChange={event => setIncludeSpread(event.target.checked)}
                   />
-                  <span>同时带入当前差值</span>
+                  <span>{spreadIncompatible ? "异量纲差值已禁止入模" : "同时带入当前差值"}</span>
                 </label>
               )}
               <button
                 type="button"
                 className="data-link"
                 disabled={Boolean(modelBlock)}
-                title={modelBlock ?? (includeSpread ? "带入当前区间的全部数值列及当前差值列" : "带入当前区间的全部数值列")}
+                title={modelBlock ?? (effectiveIncludeSpread ? "带入当前区间的全部数值列及当前差值列" : "带入当前区间的全部数值列")}
                 onClick={sendToWorkbench}
               >
                 送入计量工作台 <ArrowRight size={15} strokeWidth={1.65} />
@@ -1062,7 +1087,7 @@ export function DataDashboard({
             metadata={visible.metadata}
             dataset={visible}
             onSpreadChange={handleSpreadChange}
-            includeSpread={includeSpread}
+            includeSpread={effectiveIncludeSpread}
             breakBeforeDates={upload || sourceMode === "official" ? cnBreakDates : undefined}
           />
         </>

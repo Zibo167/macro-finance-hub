@@ -760,5 +760,79 @@ describe("P1-01, P1-02, P2-03 · 02_选择与区间.csv 与 04_界面回归.json
     expect(ui.querySelector<HTMLInputElement>('input[aria-label="对比起始期"]')?.value).toBe("2025-01");
     expect(ui.querySelector<HTMLInputElement>('input[aria-label="对比结束期"]')?.value).toBe("2025-12");
     expect(button(ui, "基期 = 100").getAttribute("aria-pressed")).toBe("true");
+    // Transformed CSV export option is offered alongside default raw export
+    expect(ui.textContent).toContain("导出原值对比 CSV");
+    expect(ui.textContent).toContain("导出当前变换 CSV");
+  });
+
+  it("P0-01 & P1-03：工作台复现元数据记录真实快照ID、内容哈希、提取时间、截止口径与筛选参数", async () => {
+    const { toPrivateWorkbenchSource } = await import("../workbenchAdapter");
+    const prepared = toPrivateWorkbenchSource(
+      {
+        cutoffMode: "strict_obs_date",
+        cutoffMeta: {
+          mode: "strict_obs_date",
+          unknownObsDatePolicy: "conservative_period_bounds",
+          excludedByCutoffCount: 2,
+          excludedUnknownObsDateCount: 1,
+          pointInTimeReady: false,
+        },
+        snapshot: {
+          snapshotId: "snap-20261230-abcdef123456",
+          contentDigest: "a".repeat(64),
+          extractedAt: "2026-12-30T08:15:00Z",
+        },
+        align: "monthly_eom",
+        normalized: false,
+        transform: "delta",
+        baseMode: "custom",
+        eomMode: "last_common_date",
+        excludeIncompleteMonth: true,
+        series: [{
+          meta: {
+            code: "cn_10y", name: "中债10Y", recordType: "raw", sourceKind: "private",
+            provider: "Choice", publisher: "中债", frequency: "D", unit: "%",
+            firstPeriod: "2025-01-02", lastPeriod: "2025-03-14", validCount: 3, gapSlots: 0,
+            notes: "", batch: 1, pointInTimeReady: false, caveats: [], topics: ["rates_credit"],
+          },
+          observations: [
+            { period: "2025-01", obsDate: "2025-01-30", value: 0, publishDate: null, flags: "" },
+            { period: "2025-02", obsDate: "2025-02-28", value: 0.2, publishDate: null, flags: "" },
+          ],
+        }],
+        rows: [
+          { period: "2025-01", values: { cn_10y: 0 }, obsDates: { cn_10y: "2025-01-30" }, publishDates: { cn_10y: null } },
+          { period: "2025-02", values: { cn_10y: 0.2 }, obsDates: { cn_10y: "2025-02-28" }, publishDates: { cn_10y: null } },
+        ],
+        warnings: [],
+      },
+      undefined,
+      {
+        start: "2025-01-01",
+        end: "2025-03-14",
+        baseMode: "custom",
+        basePeriod: "2025-01",
+        eomMode: "last_common_date",
+        excludeIncompleteMonth: true,
+      },
+    );
+    const meta = prepared.data.metadata!;
+    expect(meta.version).toBe("snap-20261230-abcdef123456@aaaaaaaaaaaa");
+    expect(meta.snapshotId).toBe("snap-20261230-abcdef123456");
+    expect(meta.contentHash).toBe("a".repeat(64));
+    expect(meta.retrievedAt).toBe("2026-12-30T08:15:00Z");
+    expect(meta.point_in_time).toBe("unverified");
+    expect(meta.parameters).toMatchObject({
+      cutoffMode: "strict_obs_date",
+      snapshotId: "snap-20261230-abcdef123456",
+      snapshotDigest: "a".repeat(64),
+      extractedAt: "2026-12-30T08:15:00Z",
+      filterStart: "2025-01-01",
+      filterEnd: "2025-03-14",
+      baseMode: "custom",
+      basePeriod: "2025-01",
+      eomMode: "last_common_date",
+      excludeIncompleteMonth: 1,
+    });
   });
 });

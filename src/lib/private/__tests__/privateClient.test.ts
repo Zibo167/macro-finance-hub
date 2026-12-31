@@ -254,7 +254,34 @@ it("实际回环服务完整往返，覆盖登录、16 项概览、目录、12 �
     const overlay = await comparePrivateSeries({ codes, align: "raw_overlay" });
     expect(toPrivateWorkbenchSource(overlay, codes[1]).data.rows[0].date).toBe("2000-Q1");
     const csv = await exportPrivateCsv({ codes, align: "monthly_eom" });
-    expect(await csv.text()).toMatch(/^# macro-finance-private-v3 .*\r\nperiod,cn_gov_10y,cn_gdp_yoy/);
+    const [comment, header] = (await csv.text()).split("\r\n");
+    const prefix = "# macro-finance-private-v3 ";
+    expect(comment.startsWith(prefix)).toBe(true);
+    const raw = JSON.parse(comment.slice(prefix.length));
+    expect(raw).toMatchObject({
+      transform: "raw", cutoffMode: "strict_obs_date", point_in_time_ready: 0,
+      snapshotId: mixed.snapshot!.snapshotId, snapshotDigest: mixed.snapshot!.contentDigest,
+    });
+    expect(raw).not.toHaveProperty("columnMeta");
+    expect(header).toBe("period,as_of,partial,date_mismatch,cn_gov_10y,cn_gov_10y__obs_date,cn_gov_10y__publish_date,cn_gdp_yoy,cn_gdp_yoy__obs_date,cn_gdp_yoy__publish_date");
+    const options = {
+      codes, align: "monthly_eom", cutoffMode: "calendar_period_overlap", end: "2001-03-14",
+      transform: "delta", baseMode: "first_valid",
+    } as const;
+    const comparison = await comparePrivateSeries(options);
+    const transformed = await exportPrivateCsv(options);
+    const [info, transformedHeader] = (await transformed.text()).split("\r\n");
+    expect(transformedHeader).toBe(header);
+    expect(JSON.parse(info.slice(prefix.length))).toMatchObject({
+      cutoffMode: options.cutoffMode, end: options.end, transform: options.transform,
+      columnMeta: comparison.columnMeta, snapshotDigest: raw.snapshotDigest,
+    });
+    const model = toPrivateWorkbenchSource(comparison, undefined, options);
+    expect(model.origin.snapshot).toEqual(comparison.snapshot);
+    expect(model.data.metadata).toMatchObject({
+      snapshotId: raw.snapshotId, contentHash: raw.snapshotDigest, point_in_time: "unverified",
+      parameters: { extractedAt: comparison.snapshot!.extractedAt, cutoffMode: options.cutoffMode, filterEnd: options.end },
+    });
     expect((await loginPrivate({ password })).authenticated).toBe(true);
     await logoutPrivate();
     await expect(fetchPrivateSeries(codes[0])).rejects.toMatchObject({ status: 401 });

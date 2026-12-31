@@ -1,7 +1,8 @@
 """Per-request, immutable Choice V3 reader. No paths or SQL come from HTTP inputs."""
 import calendar
 import csv
-from datetime import date
+from datetime import date, datetime, timezone
+import hashlib
 import io
 import json
 import math
@@ -9,8 +10,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import statistics
 
+from metrics_check import PAIRS
 from paths import private_dir, standalone
 from research_topics import NAMES, TOPICS, annotate, build_bundle, comparison_warnings
 
@@ -32,7 +33,7 @@ def open_readonly(directory: Path) -> sqlite3.Connection:
 
 
 def _bounds(period: str) -> tuple[date, date]:
-    """Match the public workbench's inclusive calendar-overlap selection."""
+    """Inclusive calendar bounds for both candidate selection and unknown dates."""
     if not isinstance(period, str):
         raise ValueError
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", period):
@@ -80,10 +81,28 @@ def _gaps(points, freq):
     return dict(gapSlots=len(missing), missingPeriods=missing)
 
 
+def _compensated_sum(values):
+    """Use identical summation order and rounding here and in the Worker."""
+    total = correction = 0.0
+    for value in values:
+        updated = total + value
+        if abs(total) >= abs(value):
+            correction += (total - updated) + value
+        else:
+            correction += (value - updated) + total
+        total = updated
+    return total + correction
+
+
 def _stats(points):
     samples = [pt["value"] for pt in points if pt["value"] is not None]
     ordered = sorted(samples)
     n = len(samples)
+    mean = _compensated_sum(samples) / n if n else None
+    std_dev = None
+    if n > 1:
+        squares = _compensated_sum((v - mean) * (v - mean) for v in samples)
+        std_dev = math.sqrt(squares / (n - 1))
 
     def quantile(p):
         if n:
@@ -94,20 +113,19 @@ def _stats(points):
     return dict(count=len(points), validCount=n,
                 latest=samples[-1] if n else None, prev=samples[-2] if n > 1 else None,
                 min=ordered[0] if n else None, max=ordered[-1] if n else None,
-                mean=statistics.fmean(samples) if n else None,
-                stdDev=statistics.stdev(samples) if n > 1 else None,
+                mean=mean, stdDev=std_dev,
                 p25=quantile(.25), median=quantile(.5), p75=quantile(.75),
                 latestPercentile=100 * sum(v <= samples[-1] for v in samples) / n if n else None)
 
 
 def _monthly(points, freq, first, last):
-    # Preserve the actual obsDate even though the alignment key becomes a month.
+    # Even in overlap mode, a quarter's end-month bucket must be in the window.
     months = {}
     for point in points:
         period = point["period"]
         month = _bounds(period)[1].isoformat()[:7] if freq == "Q" else period[:7]
         if first <= month <= last and (month not in months or point["value"] is not None):
-            months[month] = dict(point, period=month, obsDate=point["obsDate"] or (period if freq in ("D", "W") else None))
+            months[month] = dict(point, period=month)
     return list(months.values())
 
 
@@ -127,16 +145,134 @@ def _delta_unit(unit: str) -> str:
     return unit or "较基期变化"
 
 
+STRICT = "strict_obs_date"
+OVERLAP = "calendar_period_overlap"
+
+
+def _cutoff_meta(mode):
+    if not isinstance(mode, str) or mode not in (STRICT, OVERLAP):
+        raise ValueError("无效的截断口径")
+    return dict(mode=mode, unknownObsDatePolicy="conservative_period_bounds",
+                excludedByCutoffCount=0, excludedUnknownObsDateCount=0, pointInTimeReady=False)
+
+
+def _cutoff_warnings(meta, start, end):
+    if meta["mode"] == OVERLAP and (start or end):
+        return ["当前采用「日历期间重叠浏览」口径：只要月/季期间与起止区间重叠即纳入，不按观察日严格截断；如需严格截止请切换为「严格观察日期截断」。"]
+    count = meta["excludedUnknownObsDateCount"]
+    if count:
+        return [f"严格观察日期截断已对缺少实际观察日的观测采用保守期末/期初边界，排除 {count} 条可能越界的记录；严格观察日仍不代表实时发布可得（point_in_time_ready = 0）。"]
+    return []
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compact_point(pt):
+    result = [pt["period"], pt["obsDate"], pt["value"]]
+    if pt["publishDate"] is not None or pt["flags"]:
+        result.append(pt["publishDate"])
+    if pt["flags"]:
+        result.append(pt["flags"])
+    return result
+
+
+def content_digest(catalog, month_digests, latest_digest, months_digest):
+    """Stable across SQLite and D1, independent of the upload ID and chunk size."""
+    ordered = sorted(catalog)
+    return sha256(canonical({
+        "catalog": [json.loads(row[2]) for row in ordered],
+        "series": [(code, count, digest) for code, _, _, count, digest in ordered],
+        "overview": sorted(month_digests.items()),
+        "overview_latest_digest": latest_digest,
+        "overview_months_digest": months_digest,
+    }))
+
+
+def _export_column(meta, display_unit):
+    column = {key: meta[key] for key in ("code", "frequency", "unit", "recordType")}
+    column["displayUnit"] = display_unit
+    pair = PAIRS.get(meta["code"])
+    if meta["code"] == "cn_hs300_ey_gov10_pp":
+        pair = ("cn_hs300_ey_pct", "cn_gov_10y", 1, "D")
+    if meta["recordType"] == "derived" and pair:
+        column["formulaInputs"] = dict(legs=list(pair[:2]), multiplier=pair[2], pairing="same_obs_date")
+    return column
+
+
 class Repository:
+    # Only cache fingerprints, never private rows. A changed file invalidates the cache.
+    _last_fingerprint = (None, None)
+
     def __init__(self, directory: Path):
         self.db = open_readonly(directory)
         self.db.row_factory = sqlite3.Row
+        self._identity = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.db.close()
+
+    def snapshot_content(self, on_series=None):
+        """Read the same logical contents for local provenance and versioned uploads."""
+        catalog = []
+        for meta in self.list_catalog()["items"]:
+            code = meta["code"]
+            points = [compact_point(pt) for pt in self._points(meta)]
+            if len({p[0] for p in points}) != len(points):
+                raise RuntimeError(f"重复观察期: {code}")
+            catalog.append((code, meta["recordType"], canonical(meta), len(points), sha256(canonical(points))))
+            if on_series:
+                on_series(code, points)
+
+        overview = self.get_overview()
+        latest = canonical(overview["items"])
+        months = canonical(overview["availableMonths"])
+        # Read history once instead of running the overview joins for every month.
+        history = {(code, month): value for code, month, value in self.db.execute(
+            "SELECT h.code,h.period,h.value FROM watch_history h JOIN watchlist w ON w.code=h.code")}
+        codes = [r[0] for r in self.db.execute("SELECT code FROM watchlist")]
+        monthly = []
+        for month in overview["availableMonths"]:
+            prev = _previous_month(month)
+            monthly.append((month, canonical({
+                c: [history.get((c, month)), history.get((c, prev))] for c in codes
+            })))
+        month_digests = {month: sha256(items) for month, items in monthly}
+        latest_digest, months_digest = sha256(latest), sha256(months)
+        return dict(catalog=catalog, overview_months=monthly, month_digests=month_digests,
+                    meta=[("overview_latest", latest), ("overview_months", months)],
+                    overview_latest_digest=latest_digest, overview_months_digest=months_digest,
+                    content_digest=content_digest(catalog, month_digests, latest_digest, months_digest))
+
+    def _snapshot(self):
+        if self._identity is None:
+            filename = self.db.execute("PRAGMA database_list").fetchone()[2]
+            if not filename:
+                digest = sha256("\n".join(self.db.iterdump()))
+                self._identity = ("memory-" + digest[:24], digest)
+            else:
+                path = Path(filename)
+                manifest = path.with_name("manifest.json")
+                with path.open("rb") as stream:
+                    file_hash = hashlib.file_digest(stream, "sha256")
+                if standalone(manifest):
+                    file_hash.update(manifest.read_bytes())
+                key = "sqlite-" + file_hash.hexdigest()
+                cached_key, digest = Repository._last_fingerprint
+                if key != cached_key:
+                    digest = self.snapshot_content()["content_digest"]
+                    Repository._last_fingerprint = (key, digest)
+                self._identity = (key, digest)
+        return dict(snapshotId=self._identity[0], contentDigest=self._identity[1],
+                    extractedAt=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
     def get_overview(self, month=None):
         if month is None:
@@ -218,40 +354,58 @@ class Repository:
             raise KeyError
         return [by_code[code] for code in codes]
 
-    def _points(self, meta, start=None, end=None, limit=None, monthly=False):
+    def _points(self, meta, start=None, end=None, limit=None, monthly=False, *, cutoff=None):
+        if cutoff is None:
+            cutoff = _cutoff_meta(STRICT)
         first = date.min if start is None else _bounds(start)[0]
         last = date.max if end is None else _bounds(end)[1]
         if first > last or (limit is not None and (type(limit) is not int or not 1 <= limit <= 10000)):
             raise ValueError
         freq = meta["frequency"]
-        params = (meta["code"], _period(first, freq), _period(last, freq), limit or -1)
+        params = (meta["code"], _period(first, freq), _period(last, freq))
         if meta["recordType"] == "raw":
             result = self.db.execute("""
                 SELECT period,obs_date,value,publish_date,flags FROM observations
-                WHERE series_id=? AND period BETWEEN ? AND ? ORDER BY period DESC LIMIT ?""", params)
+                WHERE series_id=? AND period BETWEEN ? AND ? ORDER BY period""", params)
         else:
             result = self.db.execute("""
                 SELECT period,CASE WHEN length(period)=10 THEN period END,value,NULL,NULL
                 FROM signals WHERE metric=? AND period BETWEEN ? AND ?
-                ORDER BY period DESC LIMIT ?""", params)
+                ORDER BY period""", params)
         points = []
         for period, day, value, pub, flags in result:
-            if (not isinstance(period, str) or _period(_bounds(period)[0], freq) != period or
-                    (day is not None and not re.match("[0-9]", day)) or
-                    (value is not None and not math.isfinite(value))):
-                raise sqlite3.DataError("无效的观察期或观测值")
+            try:
+                lo, hi = _bounds(period)
+                if _period(lo, freq) != period or (value is not None and not math.isfinite(value)):
+                    raise ValueError
+                if day == "":
+                    day = None
+                if day is not None:
+                    if not isinstance(day, str) or len(day) != 10:
+                        raise ValueError
+                    lo, hi = _bounds(day)
+            except (ValueError, TypeError) as exc:
+                raise sqlite3.DataError("无效的观察期、观察日或观测值") from exc
+            if cutoff["mode"] == STRICT and (lo < first or hi > last):
+                cutoff["excludedByCutoffCount"] += 1
+                if day is None:
+                    cutoff["excludedUnknownObsDateCount"] += 1
+                continue
             points.append(dict(period=period, obsDate=day, value=value,
                                publishDate=pub or None, flags=flags or ""))
-        points.reverse()
+        if limit is not None:
+            points = points[-limit:]
         if monthly:
             return _monthly(points, freq, _period(first, "M"), _period(last, "M"))
         return points
 
-    def get_series_detail(self, code, start=None, end=None, limit=None):
+    def get_series_detail(self, code, start=None, end=None, limit=None, cutoffMode=STRICT):
+        cutoff = _cutoff_meta(cutoffMode)
         meta, = self._select([code])
-        points = self._points(meta, start, end, limit)
+        points = self._points(meta, start, end, limit, cutoff=cutoff)
         return dict(meta=meta, observations=points, gaps=_gaps(points, meta["frequency"]),
-                    stats=_stats(points))
+                    stats=_stats(points), cutoffMode=cutoffMode, cutoffMeta=cutoff,
+                    warnings=_cutoff_warnings(cutoff, start, end), snapshot=self._snapshot())
 
     def compare_series(
         self,
@@ -265,7 +419,9 @@ class Repository:
         basePeriod=None,
         eomMode="independent_eom",
         excludeIncompleteMonth=False,
+        cutoffMode=STRICT,
     ):
+        cutoff = _cutoff_meta(cutoffMode)
         if align not in ("exact", "monthly_eom", "raw_overlay") or type(normalize) is not bool:
             raise ValueError
         eff_transform = transform if transform is not None else ("index100" if normalize else "raw")
@@ -286,13 +442,10 @@ class Repository:
 
         metas = self._select(codes)
         warnings = comparison_warnings(metas)
-        raw_points_by_code = {}
-        for meta in metas:
-            points = self._points(meta, start, end, monthly=False)
-            # Calendar overlap alone can include a later month/quarter-end observation.
-            if align == "monthly_eom" and end and len(end) == 10:
-                points = [pt for pt in points if not pt["obsDate"] or pt["obsDate"] <= end]
-            raw_points_by_code[meta["code"]] = points
+        raw_points_by_code = {
+            meta["code"]: self._points(meta, start, end, cutoff=cutoff) for meta in metas
+        }
+        warnings.extend(_cutoff_warnings(cutoff, start, end))
 
         # Build aligned per-series observations before applying any value transformation.
         aligned_by_code = {}
@@ -307,9 +460,9 @@ class Repository:
                 for code in dated_codes:
                     m_map = {}
                     for pt in raw_points_by_code[code]:
-                        if pt["value"] is None:
+                        if pt["value"] is None or pt["obsDate"] is None:
                             continue
-                        obs_day = pt["obsDate"] or pt["period"]
+                        obs_day = pt["obsDate"]
                         month = obs_day[:7]
                         if first_m <= month <= last_m:
                             m_map.setdefault(month, {})[obs_day] = pt
@@ -365,7 +518,6 @@ class Repository:
         column_meta = {}
         series = []
         axes = {}
-        obs_date_axes = {}
         for meta in metas:
             code = meta["code"]
             points = [dict(pt) for pt in aligned_by_code[code]]
@@ -421,8 +573,9 @@ class Repository:
                     if base_val < 0:
                         status = "negative_base"
                         direction_flipped = True
+                        base_text = str(base_val).removesuffix(".0")
                         warnings.append(
-                            f"{meta['name']} 基准期 {req_base} 为负值（{base_val}），按基期=100 比值换算会翻转全部涨跌方向；"
+                            f"{meta['name']} 基准期 {req_base} 为负值（{base_text}），按基期=100 比值换算会翻转全部涨跌方向；"
                             "对利差、增速等可过零序列，建议改用「较基期变化」以保留原始方向与单位。"
                         )
                     for pt in points:
@@ -442,11 +595,7 @@ class Repository:
             }
             series.append(dict(meta=meta, observations=points))
             if align != "raw_overlay":
-                axes[code] = {pt["period"]: pt["value"] for pt in points}
-                obs_date_axes[code] = {
-                    pt["period"]: pt["obsDate"] or (pt["period"] if meta["frequency"] in ("D", "W") else None)
-                    for pt in points
-                }
+                axes[code] = {pt["period"]: pt for pt in points}
 
         rows = []
         has_date_mismatch = False
@@ -454,8 +603,9 @@ class Repository:
         if axes:
             periods = set().union(*axes.values())
             for period in sorted(periods, key=lambda p: (_bounds(p)[0], p)):
-                vals = {k: axis.get(period) for k, axis in axes.items()}
-                odates = {k: obs_date_axes[k].get(period) for k in axes}
+                cells = {k: axis.get(period, {}) for k, axis in axes.items()}
+                vals = {k: pt.get("value") for k, pt in cells.items()}
+                odates = {k: pt.get("obsDate") for k, pt in cells.items()}
                 distinct_dates = {d for d in odates.values() if d}
                 mismatch = align == "monthly_eom" and len(distinct_dates) > 1
                 if mismatch:
@@ -468,6 +618,7 @@ class Repository:
                     period=period,
                     values=vals,
                     obsDates=odates,
+                    publishDates={k: pt.get("publishDate") for k, pt in cells.items()},
                     asOf=as_of,
                     partial=partial,
                     dateMismatch=mismatch,
@@ -486,6 +637,9 @@ class Repository:
             warnings.append("区间包含月中截断的未完整月（表中已标注最后观测日与「未完整月」），可勾选「排除未完整月」。")
 
         return dict(
+            cutoffMode=cutoffMode,
+            cutoffMeta=cutoff,
+            snapshot=self._snapshot(),
             align=align,
             normalized=eff_transform == "index100",
             transform=eff_transform,
@@ -507,26 +661,38 @@ class Repository:
     def export_series_csv(
         self, codes, start=None, end=None, align="exact",
         eomMode="independent_eom", excludeIncompleteMonth=False,
+        cutoffMode=STRICT, transform=None, baseMode="first_valid", basePeriod=None, normalize=False,
     ):
         result = self.compare_series(
             codes, start, end, align,
             eomMode=eomMode, excludeIncompleteMonth=excludeIncompleteMonth,
+            cutoffMode=cutoffMode, transform=transform, baseMode=baseMode, basePeriod=basePeriod,
+            normalize=normalize,
         )
-        columns = [{key: entry["meta"][key] for key in ("code", "frequency", "unit", "recordType")}
-                   for entry in result["series"]]
+        snapshot = result["snapshot"]
+        columns = [_export_column(entry["meta"], result["columnMeta"][code]["displayUnit"])
+                   for code, entry in zip(codes, result["series"])]
         info = dict(sourceKind="private", point_in_time_ready=0, align=align, columns=columns,
+                    snapshotId=snapshot["snapshotId"], snapshotDigest=snapshot["contentDigest"],
+                    extractedAt=snapshot["extractedAt"], cutoffMode=cutoffMode, start=start, end=end,
+                    transform=result["transform"], baseMode=baseMode, basePeriod=basePeriod,
                     eomMode=eomMode, excludeIncompleteMonth=excludeIncompleteMonth,
                     warnings=result["warnings"])
+        if result["transform"] != "raw":
+            info["columnMeta"] = result["columnMeta"]
         stream = io.StringIO(newline="")
         stream.write("# macro-finance-private-v3 " + json.dumps(info, ensure_ascii=False) + "\r\n")
         writer = csv.writer(stream)
         if align == "raw_overlay":
-            writer.writerow(["code", "period", "obsDate", "value"])
+            writer.writerow(["code", "period", "obsDate", "publishDate", "value"])
             for entry in result["series"]:
                 for pt in entry["observations"]:
-                    writer.writerow([entry["meta"]["code"], pt["period"], pt["obsDate"], pt["value"]])
+                    writer.writerow([entry["meta"]["code"], pt["period"], pt["obsDate"], pt["publishDate"], pt["value"]])
         else:
-            writer.writerow(["period", *codes])
+            writer.writerow(["period", "as_of", "partial", "date_mismatch",
+                             *(field for c in codes for field in (c, c+"__obs_date", c+"__publish_date"))])
             for row in result["rows"]:
-                writer.writerow([row["period"], *(row["values"][code] for code in codes)])
+                writer.writerow([row["period"], row["asOf"], str(row["partial"]).lower(),
+                                 str(row["dateMismatch"]).lower(),
+                                 *(row[key][c] for c in codes for key in ("values", "obsDates", "publishDates"))])
         return stream.getvalue()

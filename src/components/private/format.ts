@@ -1,4 +1,4 @@
-import type { PrivateFrequency, PrivateTransformMode } from "@/lib/private/types";
+import type { PrivateCutoffMode, PrivateFrequency, PrivateTransformMode } from "@/lib/private/types";
 import { periodBounds } from "@/lib/quant/timeIndex";
 
 export const frequencyLabels: Record<PrivateFrequency, string> = {
@@ -18,6 +18,11 @@ export const transformLabels: Record<PrivateTransformMode, string> = {
   raw: "原值",
   delta: "较基期变化",
   index100: "基期 = 100",
+};
+
+export const cutoffModeLabels: Record<PrivateCutoffMode, string> = {
+  strict_obs_date: "严格观察日期截断（默认）",
+  calendar_period_overlap: "日历期间重叠浏览",
 };
 
 // Public CSV parsing also permits abbreviated labels. The private API requires ISO labels.

@@ -9,12 +9,12 @@ import {
   PrivateApiError, comparePrivateSeries, fetchPrivateCatalog,
 } from "@/lib/private/client";
 import type {
-  PrivateAlignment, PrivateBaseMode, PrivateComparisonResult, PrivateEomMode,
+  PrivateAlignment, PrivateBaseMode, PrivateComparisonResult, PrivateCutoffMode, PrivateEomMode,
   PrivateSeriesMeta, PrivateTransformMode,
 } from "@/lib/private/types";
 import type { PrivateWorkbenchOrigin } from "@/lib/private/workbenchAdapter";
 import {
-  alignmentLabels, chartSlots, formatPrivateNumber, frequencyLabels, transformLabels,
+  alignmentLabels, chartSlots, cutoffModeLabels, formatPrivateNumber, frequencyLabels, transformLabels,
   isPrivatePeriod, validatePrivateDateRange,
 } from "./format";
 import { usePrivateDownload } from "./usePrivateDownload";
@@ -22,6 +22,7 @@ import { usePrivateDownload } from "./usePrivateDownload";
 export type PrivateCompareState = {
   codes: string[];
   align: PrivateAlignment;
+  cutoffMode: PrivateCutoffMode;
   transform: PrivateTransformMode;
   baseMode: PrivateBaseMode;
   basePeriod: string;
@@ -171,14 +172,14 @@ export function PrivateComparePanel({
     overlayCode?: string,
     context?: Partial<Pick<
       PrivateWorkbenchOrigin,
-      "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
+      "cutoffMode" | "start" | "end" | "baseMode" | "basePeriod" | "eomMode" | "excludeIncompleteMonth"
     >>,
   ) => void;
   onAuthFailure: (message: string) => void;
   onActivity: () => void;
 }) {
   const {
-    codes, align, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth,
+    codes, align, cutoffMode, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth,
     draftStart, draftEnd, appliedStart, appliedEnd,
   } = state;
 
@@ -228,6 +229,7 @@ export function PrivateComparePanel({
       start: appliedStart,
       end: appliedEnd,
       align,
+      ...(cutoffMode !== "strict_obs_date" ? { cutoffMode } : {}),
       normalize: transform === "index100",
       ...(transform !== "raw" ? { transform, baseMode } : {}),
       ...(transform !== "raw" && baseMode === "custom" && basePeriod ? { basePeriod } : {}),
@@ -254,7 +256,7 @@ export function PrivateComparePanel({
       });
     return () => controller.abort();
   }, [
-    codes, align, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth,
+    codes, align, cutoffMode, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth,
     appliedStart, appliedEnd, onAuthFailure, onActivity,
   ]);
 
@@ -300,6 +302,7 @@ export function PrivateComparePanel({
   const mismatchRows = useMemo(() => result?.rows.filter(r => r.dateMismatch) ?? [], [result]);
 
   const sendContext = {
+    cutoffMode,
     start: appliedStart,
     end: appliedEnd,
     baseMode: transform === "raw" ? undefined : baseMode,
@@ -351,6 +354,19 @@ export function PrivateComparePanel({
               onChange={event => onChangeState(prev => ({ ...prev, align: event.target.value as PrivateAlignment }))}
             >
               {(Object.entries(alignmentLabels) as [PrivateAlignment, string][]).map(([key, label]) => (
+                <option key={key} value={key}>{label}</option>
+              ))}
+            </select>
+          </label>
+
+          <label className="private-align-field">
+            <span>样本截止口径</span>
+            <select
+              aria-label="对比样本截止口径"
+              value={cutoffMode}
+              onChange={event => onChangeState(prev => ({ ...prev, cutoffMode: event.target.value as PrivateCutoffMode }))}
+            >
+              {(Object.entries(cutoffModeLabels) as [PrivateCutoffMode, string][]).map(([key, label]) => (
                 <option key={key} value={key}>{label}</option>
               ))}
             </select>
@@ -492,13 +508,14 @@ export function PrivateComparePanel({
               type="button"
               className="data-link"
               disabled={exporting}
-              title="仅限当前已登录本人会话导出原始对比 CSV，不对外公开"
+              title="仅限当前已登录本人会话导出原始对比 CSV（含逐列观察日与口径元数据），不对外公开"
               onClick={() => void download(
                 {
                   codes,
                   start: appliedStart,
                   end: appliedEnd,
                   align,
+                  ...(cutoffMode !== "strict_obs_date" ? { cutoffMode } : {}),
                   eomMode: align === "monthly_eom" ? eomMode : undefined,
                   excludeIncompleteMonth: align === "monthly_eom" ? excludeIncompleteMonth : undefined,
                 },
@@ -508,6 +525,33 @@ export function PrivateComparePanel({
               <Download size={15} strokeWidth={1.65} />
               {exporting ? "导出中…" : transform !== "raw" ? "导出原值对比 CSV" : "导出对比 CSV"}
             </button>
+            {transform !== "raw" && (
+              <button
+                type="button"
+                className="data-link"
+                disabled={exporting}
+                title="导出当前变换结果 CSV（含逐列基准期、单位及观察日元数据），不影响默认原值导出"
+                onClick={() => void download(
+                  {
+                    codes,
+                    start: appliedStart,
+                    end: appliedEnd,
+                    align,
+                    ...(cutoffMode !== "strict_obs_date" ? { cutoffMode } : {}),
+                    normalize: transform === "index100",
+                    transform,
+                    baseMode,
+                    ...(baseMode === "custom" && basePeriod ? { basePeriod } : {}),
+                    eomMode: align === "monthly_eom" ? eomMode : undefined,
+                    excludeIncompleteMonth: align === "monthly_eom" ? excludeIncompleteMonth : undefined,
+                  },
+                  `private_compare_${align}_${transform}.csv`,
+                )}
+              >
+                <Download size={15} strokeWidth={1.65} />
+                {exporting ? "导出中…" : `导出当前变换 CSV（${transformLabels[transform]}）`}
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -642,11 +686,21 @@ export function PrivateComparePanel({
                 </div>
               )}
               <div className="wb-table-head">
-                <h3>
-                  对齐数据表（最新 36 期预览，共 {result.rows.length} 期
-                  {partialRows.length > 0 ? ` · 含 ${partialRows.length} 个未完整月` : ""}
-                  {mismatchRows.length > 0 ? ` · ${mismatchRows.length} 个月各列观测日不同` : ""}）
-                </h3>
+                <div>
+                  <h3>
+                    对齐数据表（最新 36 期预览，共 {result.rows.length} 期
+                    {partialRows.length > 0 ? ` · 含 ${partialRows.length} 个未完整月` : ""}
+                    {mismatchRows.length > 0 ? ` · ${mismatchRows.length} 个月各列观测日不同` : ""}）
+                  </h3>
+                  <p className="meta">
+                    截止口径：{cutoffModeLabels[result.cutoffMode ?? cutoffMode]}
+                    {result.cutoffMeta && result.cutoffMeta.excludedByCutoffCount > 0
+                      ? `（已排除 ${result.cutoffMeta.excludedByCutoffCount} 条越界观测）`
+                      : ""}
+                    {result.snapshot ? ` · 快照 ${result.snapshot.snapshotId.slice(0, 28)}` : ""}
+                    {" · point_in_time_ready = 0"}
+                  </p>
+                </div>
                 <span className="wb-scroll-hint">← 左右滑动或方向键查看全部列 →</span>
               </div>
               <div className="wb-table" role="region" tabIndex={0} aria-label="多指标对齐明细表">

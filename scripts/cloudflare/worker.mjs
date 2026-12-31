@@ -187,7 +187,7 @@ async function runQuery(repo, route, params) {
     return repo.listCatalog(params);
   }
   if (route === "/series") {
-    checkFields(params, new Set(["code", "start", "end", "limit"]), ["code"]);
+    checkFields(params, new Set(["code", "start", "end", "limit", "cutoffMode"]), ["code"]);
     let limit = null;
     if ("limit" in params) {
       if (!/^[1-9][0-9]{0,4}$/.test(params.limit)) throw new AuthError(400);
@@ -197,6 +197,7 @@ async function runQuery(repo, route, params) {
       code: params.code,
       start: params.start ?? null,
       end: params.end ?? null,
+      cutoffMode: params.cutoffMode,
       limit,
     });
   }
@@ -205,13 +206,8 @@ async function runQuery(repo, route, params) {
     return repo.getTopicBundle(params.topic);
   }
   if (route === "/compare" || route === "/export") {
-    const allowed = new Set(["codes", "start", "end", "align", "eomMode", "excludeIncompleteMonth"]);
-    if (route === "/compare") {
-      allowed.add("normalize");
-      allowed.add("transform");
-      allowed.add("baseMode");
-      allowed.add("basePeriod");
-    }
+    const allowed = new Set(["codes", "start", "end", "align", "eomMode", "excludeIncompleteMonth",
+      "normalize", "transform", "baseMode", "basePeriod", "cutoffMode"]);
     checkFields(params, allowed, ["codes"]);
     const { codes, start, end, align, transform, baseMode, basePeriod, eomMode } = params;
     const { normalize = false, excludeIncompleteMonth = false } = params;
@@ -228,33 +224,13 @@ async function runQuery(repo, route, params) {
       (baseMode !== undefined && typeof baseMode !== "string") ||
       (basePeriod !== undefined && typeof basePeriod !== "string") ||
       (eomMode !== undefined && typeof eomMode !== "string") ||
+      (params.cutoffMode !== undefined && typeof params.cutoffMode !== "string") ||
       typeof normalize !== "boolean" ||
       typeof excludeIncompleteMonth !== "boolean"
     ) {
       throw new AuthError(400);
     }
-    if (route === "/export") {
-      return repo.exportSeriesCsv({
-        codes,
-        start: start ?? null,
-        end: end ?? null,
-        align: align ?? "exact",
-        eomMode: eomMode ?? "independent_eom",
-        excludeIncompleteMonth,
-      });
-    }
-    return repo.compareSeries({
-      codes,
-      start: start ?? null,
-      end: end ?? null,
-      align: align ?? "exact",
-      normalize,
-      transform: transform ?? null,
-      baseMode: baseMode ?? "first_valid",
-      basePeriod: basePeriod ?? null,
-      eomMode: eomMode ?? "independent_eom",
-      excludeIncompleteMonth,
-    });
+    return route === "/export" ? repo.exportSeriesCsv(params) : repo.compareSeries(params);
   }
   throw new AuthError(404);
 }

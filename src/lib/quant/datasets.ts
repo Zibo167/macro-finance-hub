@@ -1,6 +1,6 @@
 import { computeSeriesStats, parseMacroCsv, selectDataset, type MacroDataset, type MacroRow } from "./csv";
 import {
-  asUpload, derivedId, normalizeMetadata, spreadSeries, verifySpreadPython, withSample,
+  asUpload, derivedId, isBlockedSpread, normalizeMetadata, spreadSeries, verifySpreadPython, withSample,
   type MetricMetadata, type SourceKind, type SpreadDefinition,
 } from "./metadata";
 
@@ -174,6 +174,7 @@ export async function loadMacroDataset(meta: DatasetMeta, readText = fetchText):
 
 export function describeUpload(name: string, data: MacroDataset): DatasetMeta {
   const known = macroDatasets.flatMap(meta => meta.columns);
+  known.push(rate("ust_10y_pct", "美债 10Y"), rate("ust_2y_pct", "美债 2Y"));
   const columns = data.columns.map((key, index) => {
     const base = known.find(item => item.key === key) ?? column(key, key, "", index === 1 ? "right" : "left", 4);
     const units = data.metadata?.units;
@@ -207,17 +208,82 @@ const scenarioAssumptions: Record<string, string> = {
   fx_carry_volatility_monthly: "模拟墨日套息月收益，近似为比索兑日元对数涨幅百分数加上月墨日利差 bp 除以 1200。",
 };
 
-export function spreadDefinition(a: MacroColumn, b: MacroColumn, convert = false): SpreadDefinition {
+export function rateMarket(key: string): "us" | "cn" | "eu" | "jp" | undefined {
+  if (/^(us_|ust_|fed_|sofr)/.test(key)) return "us";
+  if (/^(cn_|dr007|lpr_)/.test(key)) return "cn";
+  if (/^ecb_/.test(key)) return "eu";
+  if (/^boj_/.test(key)) return "jp";
+}
+
+export function areUnitsCompatible(a: Pick<MacroColumn, "unit">, b: Pick<MacroColumn, "unit">): boolean {
+  const ua = a.unit.trim();
+  const ub = b.unit.trim();
+  if (!ua && !ub) return true;
+  return ua === ub;
+}
+
+export function isCrossCountryRateSpread(a: MacroColumn, b: MacroColumn): boolean {
+  const ma = rateMarket(a.key);
+  const mb = rateMarket(b.key);
+  return Boolean(a.isRate && b.isRate && ma && mb && ma !== mb);
+}
+
+const tenorDays: Record<string, number> = {
+  fed_funds: 1, dr007: 7, lpr_1y: 365, us_2y: 730, ust_2y_pct: 730,
+  us_10y: 3650, ust_10y_pct: 3650, cn_10y: 3650,
+};
+
+export function isSameCountryTermSpread(a: MacroColumn, b: MacroColumn): boolean {
+  if (!a.isRate || !b.isRate) return false;
+  const ma = rateMarket(a.key);
+  const mb = rateMarket(b.key);
+  if (!ma || !mb || ma !== mb) return false;
+  return tenorDays[a.key] > tenorDays[b.key];
+}
+
+export function spreadDefinition(
+  a: MacroColumn,
+  b: MacroColumn,
+  convert = false,
+  customDefinition?: SpreadDefinition["customDefinition"],
+): SpreadDefinition {
+  const compatible = areUnitsCompatible(a, b);
+  if (!compatible) {
+    if (customDefinition) {
+      return {
+        left: a.key,
+        right: b.key,
+        multiplier: 1,
+        unit: customDefinition.unit.trim(),
+        title: `自定义异量纲组合 · ${a.label} − ${b.label}`,
+        sample: null,
+        dimensionCompatible: false,
+        customDefinition: {
+          unit: customDefinition.unit.trim(),
+          formula: customDefinition.formula.trim(),
+          transformation: customDefinition.transformation.trim(),
+          riskNote: customDefinition.riskNote.trim(),
+        },
+        transformation:
+          `${customDefinition.formula.trim()}；${customDefinition.transformation.trim()}；[异量纲风险标记] ${customDefinition.riskNote.trim()}`,
+      };
+    }
+    return {
+      left: a.key,
+      right: b.key,
+      multiplier: 1,
+      unit: "异量纲（已阻止）",
+      title: `异量纲组合 · ${a.label} 与 ${b.label}（默认禁止原值相减）`,
+      sample: null,
+      dimensionCompatible: false,
+      transformation: `异量纲指标（${a.unit || "未标注"} 与 ${b.unit || "未标注"}）默认禁止直接原值相减`,
+    };
+  }
   const bothPercent = a.unit === "%" && b.unit === "%";
   const growth = [a, b].every(c => /^(?:cn_)?m[12]_yoy$/.test(c.key));
-  const market = (key: string) => {
-    if (/^(us_|ust_|fed_)/.test(key)) return "us";
-    if (/^(cn_|dr007|lpr_)/.test(key)) return "cn";
-    if (/^ecb_/.test(key)) return "eu";
-    if (/^boj_/.test(key)) return "jp";
-  };
-  const cross = a.isRate && b.isRate && market(a.key) && market(b.key) && market(a.key) !== market(b.key);
-  const title = growth ? "增速差与负值区间" : cross ? `跨国利差 · ${a.label} − ${b.label}` : "利差与倒挂区间";
+  const cross = isCrossCountryRateSpread(a, b);
+  const title = growth ? "增速差与负值区间" : cross ? `跨国利差 · ${a.label} − ${b.label}`
+    : isSameCountryTermSpread(a, b) ? "利差与倒挂区间" : "差值与负值区间";
   const multiplier = (convert && a.unit !== "bp" && b.unit !== "bp") || (bothPercent && !growth) ? 100 : 1;
   const unit = multiplier === 100 ? "bp" : growth ? "个百分点" : a.unit && a.unit === b.unit ? a.unit : "原值";
   const assumption = convert && !bothPercent ? "按用户指定将两列视为百分数，" : "";
@@ -264,6 +330,7 @@ export function dashboardSpread(rows: readonly MacroRow[], definition: SpreadDef
 export function spreadReproductionCode(data: MacroDataset): string {
   const { rows, metadata } = selectDataset(data, data.rows);
   if (!metadata?.spread) throw new Error("请先选择两个指标。");
+  if (isBlockedSpread(metadata.spread, metadata.units)) throw new Error("异量纲差值未启用，无法生成复现脚本。");
   const { left, right, columnId } = metadata.spread;
   const encoded = JSON.stringify(JSON.stringify({
     metadata: normalizeMetadata(metadata), dates: rows.map(r => r.date),

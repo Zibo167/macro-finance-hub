@@ -359,14 +359,14 @@ export function fetchPrivateCatalog(
 }
 
 export function fetchPrivateSeries(
-  code: string, { start, end, limit }: PrivateSeriesOptions = {}, signal?: AbortSignal,
+  code: string, { start, end, limit, cutoffMode }: PrivateSeriesOptions = {}, signal?: AbortSignal,
 ) {
-  return json(query("/series", { code, start, end, limit }), privateContract.detail, signal);
+  return json(query("/series", { code, start, end, limit, cutoffMode }), privateContract.detail, signal);
 }
 
 export async function comparePrivateSeries(
   {
-    codes, start, end, align, normalize, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth,
+    codes, start, end, align, normalize, transform, baseMode, basePeriod, eomMode, excludeIncompleteMonth, cutoffMode,
   }: PrivateComparisonRequest,
   signal?: AbortSignal,
 ) {
@@ -380,6 +380,7 @@ export async function comparePrivateSeries(
   if (basePeriod !== undefined) body.basePeriod = basePeriod;
   if (eomMode !== undefined) body.eomMode = eomMode;
   if (excludeIncompleteMonth !== undefined) body.excludeIncompleteMonth = excludeIncompleteMonth;
+  if (cutoffMode !== undefined) body.cutoffMode = cutoffMode;
   return json("/compare", privateContract.comparison, signal, {
     csrf: ownerToken(), body,
   });
@@ -390,7 +391,10 @@ export function fetchPrivateTopic(topic: PrivateTopicId, signal?: AbortSignal) {
 }
 
 export async function exportPrivateCsv(
-  { codes, start, end, align, eomMode, excludeIncompleteMonth }: PrivateExportRequest, signal?: AbortSignal,
+  {
+    codes, start, end, align, eomMode, excludeIncompleteMonth, cutoffMode, normalize, transform, baseMode, basePeriod,
+  }: PrivateExportRequest,
+  signal?: AbortSignal,
 ) {
   const body: Record<string, unknown> = { codes };
   if (start !== undefined) body.start = start;
@@ -398,6 +402,11 @@ export async function exportPrivateCsv(
   if (align !== undefined) body.align = align;
   if (eomMode !== undefined) body.eomMode = eomMode;
   if (excludeIncompleteMonth !== undefined) body.excludeIncompleteMonth = excludeIncompleteMonth;
+  if (cutoffMode !== undefined) body.cutoffMode = cutoffMode;
+  if (normalize !== undefined) body.normalize = normalize;
+  if (transform !== undefined) body.transform = transform;
+  if (baseMode !== undefined) body.baseMode = baseMode;
+  if (basePeriod !== undefined) body.basePeriod = basePeriod;
   return request("/export", async response => {
     if (!/^text\/csv(?:;|$)/i.test(response.headers.get("Content-Type") ?? "")) throw new Error();
     return response.blob();

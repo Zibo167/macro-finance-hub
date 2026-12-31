@@ -212,7 +212,12 @@ async function seedSyntheticChoiceD1(
   };
 
   const catalog = rawDefs.map((d) => {
-    const pts = seriesPoints[d.code] || [["2025-02", "2025-02-28", 1.5, null, ""]];
+    const defaultPeriod = d.frequency === "D" || d.frequency === "W"
+      ? "2025-02-28"
+      : d.frequency === "Q"
+        ? "2025-Q1"
+        : "2025-02";
+    const pts = seriesPoints[d.code] || [[defaultPeriod, "2025-02-28", 1.5, null, ""]];
     const firstPeriod = pts[0][0];
     const lastPeriod = pts[pts.length - 1][0];
     return annotate(
@@ -269,7 +274,12 @@ async function seedSyntheticChoiceD1(
     .run();
 
   for (const item of catalog) {
-    const pts = seriesPoints[item.code] || [["2025-02", "2025-02-28", 1.5, null, ""]];
+    const defaultPeriod = item.frequency === "D" || item.frequency === "W"
+      ? "2025-02-28"
+      : item.frequency === "Q"
+        ? "2025-Q1"
+        : "2025-02";
+    const pts = seriesPoints[item.code] || [[defaultPeriod, "2025-02-28", 1.5, null, ""]];
     await d1
       .prepare("INSERT INTO private_series_chunks (code, chunk_idx, points_json) VALUES (?, 0, ?)")
       .bind(item.code, JSON.stringify(pts))
@@ -619,6 +629,7 @@ describe("Cloudflare Worker D1 Private Research Backend", () => {
     );
     expect(detail.gaps.missingPeriods).toEqual(["2025-03"]);
     expect(detail.stats.validCount).toBe(3);
+    expect(detail.cutoffMode).toBe("strict_obs_date");
 
     // All 12 topics validate cleanly
     for (const topic of privateTopics) {
@@ -645,6 +656,15 @@ describe("Cloudflare Worker D1 Private Research Backend", () => {
     });
     expect(cmpRes.status).toBe(200);
     const cmp = privateContract.comparison.parse(await cmpRes.json());
+    expect(cmp.cutoffMode).toBe("strict_obs_date");
+    const explicit = await callWorker(d1, "/compare", {
+      method: "POST", jar, csrf: owner.csrfToken,
+      body: { codes: ["gl_brent_spot_month", "cn_shfe_gold_close"], align: "monthly_eom",
+        normalize: true, cutoffMode: "strict_obs_date" },
+    });
+    const strict = privateContract.comparison.parse(await explicit.json());
+    expect(strict.cutoffMode).toBe(cmp.cutoffMode);
+    expect(strict.rows).toEqual(cmp.rows);
     expect(cmp.warnings.some((w) => w.includes("混频"))).toBe(true);
     expect(cmp.warnings.some((w) => w.includes("不同币种"))).toBe(true);
     expect(cmp.warnings.some((w) => w.includes("期货与现货"))).toBe(true);
@@ -661,6 +681,21 @@ describe("Cloudflare Worker D1 Private Research Backend", () => {
     expect(expRes.headers.get("Content-Disposition")).toContain("macro-private-v3.csv");
     const csv = await expRes.text();
     expect(csv.startsWith("# macro-finance-private-v3 ")).toBe(true);
-    expect(csv).toContain("period,cn_cpi_yoy,cn_ppi_yoy");
+    const header = (text: string) => JSON.parse(text.split("\n")[0].slice("# macro-finance-private-v3 ".length));
+    expect(header(csv)).toMatchObject({ transform: "raw", cutoffMode: "strict_obs_date" });
+    expect(header(csv)).not.toHaveProperty("columnMeta");
+    const transformed = await callWorker(d1, "/export", {
+      method: "POST", jar, csrf: owner.csrfToken,
+      body: { codes: ["cn_cpi_yoy", "cn_ppi_yoy"], align: "exact", end: "2025-03-14",
+        cutoffMode: "calendar_period_overlap", normalize: true, transform: "index100", baseMode: "first_valid" },
+    });
+    expect(transformed.status).toBe(200);
+    expect(header(await transformed.text())).toMatchObject({
+      transform: "index100", cutoffMode: "calendar_period_overlap", end: "2025-03-14",
+      columnMeta: { cn_cpi_yoy: { transform: "index100" }, cn_ppi_yoy: { transform: "index100" } },
+    });
+    expect(csv).toContain(
+      "period,as_of,partial,date_mismatch,cn_cpi_yoy,cn_cpi_yoy__obs_date,cn_cpi_yoy__publish_date,cn_ppi_yoy,cn_ppi_yoy__obs_date,cn_ppi_yoy__publish_date",
+    );
   });
 });

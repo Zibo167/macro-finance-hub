@@ -76,7 +76,16 @@ class QueryTests(unittest.TestCase):
         self.assertAlmostEqual(r["stats"]["latestPercentile"], 100 / 15)
         self.assertEqual(r["observations"][0]["flags"], "missing")
         self.assertIsNone(r["observations"][0]["publishDate"])
-        q = self.repo.get_series_detail("cn_gdp_yoy", start="2000-02", end="2000-11")
+        directory = make_snapshot(self.root / "quarter-end")
+        with closing(sqlite3.connect(directory / "choice.sqlite3")) as db:
+            db.execute("UPDATE observations SET obs_date='2000-12-31' WHERE series_id='cn_gdp_yoy' AND period='2000-Q4'")
+            db.commit()
+        with Repository(directory) as repo:
+            args = dict(code="cn_gdp_yoy", start="2000-02", end="2000-11")
+            strict = repo.get_series_detail(**args, cutoffMode="strict_obs_date")
+            self.assertEqual([p["period"] for p in strict["observations"]], ["2000-Q1", "2000-Q2"])
+            self.assertEqual(strict["cutoffMeta"]["excludedByCutoffCount"], 1)
+            q = repo.get_series_detail(**args, cutoffMode="calendar_period_overlap")
         self.assertEqual(q["gaps"]["missingPeriods"], ["2000-Q3"])
         self.assertEqual([p["period"] for p in q["observations"]], ["2000-Q1", "2000-Q2", "2000-Q4"])
         d = self.repo.get_series_detail("cn_aa_aaa_bp", end="2000-03", limit=2)
@@ -122,7 +131,8 @@ class QueryTests(unittest.TestCase):
                          ["2000-03", "2000-06", "2000-12", "2001-03"])
         self.assertEqual([s["observations"][0]["obsDate"] for s in monthly["series"][:2]],
                          ["2000-01-20", "2000-01-14"])
-        cropped = self.repo.compare_series(codes, end="2000-02", align="monthly_eom")
+        cropped = self.repo.compare_series(codes, end="2000-02", align="monthly_eom",
+                                           cutoffMode="calendar_period_overlap")
         self.assertEqual(cropped["series"][3]["observations"], [])
         raw = self.repo.compare_series(codes, align="raw_overlay")
         self.assertEqual(raw["rows"], [])
@@ -179,7 +189,13 @@ class QueryTests(unittest.TestCase):
         combined = self.repo.compare_series(["cn_property_sales_ytd_yoy", "cn_gdp_yoy"], align="monthly_eom")
         self.assertIn("累计同比", "".join(combined["warnings"]))
         rows = list(csv.reader(io.StringIO(body)))
-        self.assertEqual(rows[0], ["period", *codes])
-        self.assertEqual(rows[2][2], "")
+        self.assertEqual(header["cutoffMode"], "strict_obs_date")
+        self.assertEqual(header["transform"], "raw")
+        self.assertRegex(header["snapshotDigest"], "^[a-f0-9]{64}$")
+        self.assertEqual(rows[0], ["period", "as_of", "partial", "date_mismatch",
+                                   "gl_brent_spot_month", "gl_brent_spot_month__obs_date",
+                                   "gl_brent_spot_month__publish_date", "cn_gold_close",
+                                   "cn_gold_close__obs_date", "cn_gold_close__publish_date"])
+        self.assertEqual(rows[2][7:], ["", "", ""])
         raw = self.repo.export_series_csv(codes, align="raw_overlay")
-        self.assertIn("code,period,obsDate,value\r\n", raw)
+        self.assertIn("code,period,obsDate,publishDate,value\r\n", raw)

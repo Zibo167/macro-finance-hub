@@ -338,19 +338,21 @@ export function ModelPanel({
 }) {
   const { data, meta } = source;
   const derivedCol = data.metadata?.spread?.columnId;
+  const derivedIsCustomCrossDimension = Boolean(data.metadata?.spread?.customDefinition);
+  const defaultSeries = meta.defaultSeries.filter(key => !derivedIsCustomCrossDimension || key !== derivedCol);
   const defaultTarget = targetRemovedNotice
     ? ""
     : initialTarget && data.columns.includes(initialTarget)
       ? initialTarget
-      : source.key === "dashboard" && derivedCol && data.columns.includes(derivedCol)
+      : source.key === "dashboard" && derivedCol && data.columns.includes(derivedCol) && !derivedIsCustomCrossDimension
         ? derivedCol
-        : meta.defaultSeries[0];
+        : defaultSeries[0] ?? data.columns.find(key => key !== derivedCol) ?? "";
   const resolvedInitialGroup = (() => {
     const validInitial = (initialGroup ?? []).filter(c => data.columns.includes(c)).slice(0, 4);
     if (validInitial.length >= 2) return validInitial;
     return ["us_10y", "cn_10y", "usdcny"].every(c => data.columns.includes(c))
       ? ["us_10y", "cn_10y", "usdcny"]
-      : meta.defaultSeries.slice(0, 4);
+      : defaultSeries.slice(0, 4);
   })();
   const [task, setTask] = useState<Task>(requestedTask?.task ?? "adf");
   const [target, setTarget] = useState(defaultTarget);
@@ -585,6 +587,18 @@ export function ModelPanel({
         columnLabels={columnLabels}
         scopeLabel={multi ? "当前多变量联合样本" : target ? `当前选列 ${columnLabels[target] ?? target}` : "待选目标变量"}
       />
+    )}
+    {derivedIsCustomCrossDimension && derivedCol && activeColumns.includes(derivedCol) && data.metadata?.spread?.customDefinition && (
+      <aside className="wb-callout-warn" role="note">
+        <div className="wb-callout-head">
+          <TriangleAlert size={15} strokeWidth={1.65} />
+          <strong>自定义异量纲派生变量风险标记</strong>
+        </div>
+        <p>
+          当前建模包含异量纲自定义变量 <code>{derivedCol}</code>（单位：{data.metadata.spread.customDefinition.unit}；
+          公式：{data.metadata.spread.customDefinition.formula}；风险说明：{data.metadata.spread.customDefinition.riskNote}）。
+        </p>
+      </aside>
     )}
     <div className="lab-grid" id="model-panel" role="tabpanel" aria-labelledby={"tab-" + task}>
       <div className="lab-controls">

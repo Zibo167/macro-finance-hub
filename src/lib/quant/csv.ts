@@ -1,5 +1,5 @@
 import {
-  derivedId, metadataComment, readMetadata, spreadSeries, spreadValue, withSample,
+  derivedId, isBlockedSpread, metadataComment, readMetadata, spreadSeries, spreadValue, withSample,
   type MetricMetadata, type SourceKind, type SpreadDefinition,
 } from "./metadata";
 import {
@@ -177,6 +177,9 @@ function validateDerived(columns: string[], rows: MacroRow[], metadata: MetricMe
     return;
   }
   const { columnId, left, right, multiplier, unit } = spread;
+  if (isBlockedSpread(spread, metadata.units)) {
+    throw new Error("异量纲指标默认禁止直接原值相减并生成派生列，须提供显式自定义单位、变换、公式及风险标记。");
+  }
   if (left === right || columnId !== derivedId(left, right) ||
       ![left, right, columnId].every(key => columns.includes(key)) ||
       metadata.units[columnId] !== unit || (unit === "个百分点" && multiplier !== 1) ||
@@ -219,6 +222,11 @@ export function prepareWorkbenchDataset(data: MacroDataset, options: TransferOpt
   const units = { ...metadata.units };
   if (prior) delete units[prior];
   if (columnId) {
+    if (isBlockedSpread(spread, units)) {
+      throw new Error(
+        `异量纲指标（${units[left] || "未标注"} 与 ${units[right] || "未标注"}）默认禁止直接原值相减并送入建模工作台；请改选同量纲指标，或提供显式单位、变换、公式及风险说明。`,
+      );
+    }
     if (columns.includes(columnId)) throw new Error("派生列与原始列重名，请先重命名。");
     columns.push(columnId);
     units[columnId] = unit;
